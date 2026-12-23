@@ -1,0 +1,17 @@
+[Unit]
+Description=ProxyRecon - proxy MITM con cache e pannello web
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/proxyrecon/venv/bin/proxyrecon serve --config /etc/proxyrecon/config.toml
+# Rete di sicurezza: anche dopo un crash non restano regole iptables orfane.
+ExecStopPost=/opt/proxyrecon/venv/bin/proxyrecon cleanup --config /etc/proxyrecon/config.toml
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

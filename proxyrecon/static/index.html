@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ProxyRecon</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>ProxyRecon</h1>
+      <span id="engine-pill" class="pill" role="status"><span class="pill-icon" aria-hidden="true">…</span><span class="pill-text">…</span></span>
+    </div>
+    <button id="poweroff" class="btn btn-danger" type="button" title="Spegne tutti gli scope e il motore">⏻ Spegni tutto</button>
+  </header>
+
+  <main>
+    <div id="error-box" class="alert" hidden><strong>Errore</strong><pre id="error-text"></pre></div>
+    <div id="warn-box" class="alert alert-warn" hidden><pre id="warn-text"></pre></div>
+
+    <section class="scopes" aria-label="Scope" id="scopes"></section>
+    <p id="info-line" class="muted small"></p>
+
+    <section class="panel" aria-label="Statistiche">
+      <div class="panel-head">
+        <h2>Statistiche</h2>
+        <div class="filters">
+          <label>Scope <select id="f-scope">
+            <option value="">Tutti</option><option value="host">Sistema</option><option value="docker">Docker</option>
+            <option value="explicit">Esplicito</option><option value="import">Importate</option>
+          </select></label>
+          <label>Protocollo <select id="f-proto">
+            <option value="">Tutti</option><option value="http">HTTP</option><option value="dns">DNS</option>
+          </select></label>
+        </div>
+      </div>
+      <div class="kpis">
+        <div class="tile"><div class="tile-label">Richieste totali</div><div class="tile-value" id="k-total">–</div><div class="tile-sub">viste dal proxy</div></div>
+        <div class="tile"><div class="tile-label">Risparmiate</div><div class="tile-value" id="k-saved">–</div><div class="tile-sub" id="k-saved-sub">servite dalla cache</div></div>
+        <div class="tile"><div class="tile-label">Non risparmiate</div><div class="tile-value" id="k-fwd">–</div><div class="tile-sub" id="k-fwd-sub">inoltrate al target</div></div>
+        <div class="tile"><div class="tile-label">Hit rate</div><div class="tile-value" id="k-rate">–</div>
+          <div class="meter" role="meter" aria-label="Hit rate" aria-valuemin="0" aria-valuemax="100" id="k-meter" aria-valuenow="0"><div class="meter-fill" id="k-meter-fill"></div></div></div>
+        <div class="tile"><div class="tile-label">Salvate in cache</div><div class="tile-value" id="k-stored">–</div><div class="tile-sub" id="k-stored-sub">risposte uniche</div></div>
+        <div class="tile"><div class="tile-label">Dati risparmiati</div><div class="tile-value" id="k-bytes">–</div><div class="tile-sub">non scaricati dal target</div></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="tabs" role="tablist">
+        <button class="tab active" role="tab" data-tab="cache" aria-selected="true" type="button">Richieste in cache</button>
+        <button class="tab" role="tab" data-tab="learning" aria-selected="false" type="button">Apprendimento</button>
+      </div>
+
+      <div id="tab-cache">
+        <div class="toolbar">
+          <input id="f-q" type="search" placeholder="Cerca nell'URL" aria-label="Cerca nell'URL">
+          <select id="f-method" aria-label="Metodo">
+            <option value="">Metodo</option><option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option>
+            <option>DELETE</option><option>HEAD</option><option>OPTIONS</option><option>DNS</option>
+          </select>
+          <input id="f-host" list="hosts" placeholder="Host" aria-label="Host">
+          <datalist id="hosts"></datalist>
+          <select id="f-status" aria-label="Stato HTTP">
+            <option value="">Stato</option><option value="2">2xx</option><option value="3">3xx</option><option value="4">4xx</option><option value="5">5xx</option>
+          </select>
+          <label class="check"><input id="f-hit" type="checkbox"> solo con hit</label>
+          <span class="spacer"></span>
+          <button id="export" class="btn btn-ghost" type="button">Esporta HAR</button>
+          <button id="import" class="btn btn-ghost" type="button">Importa HAR</button>
+          <input id="import-file" type="file" accept=".har,application/json" hidden>
+          <button id="clear" class="btn btn-ghost btn-ghost-danger" type="button">Svuota</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th class="num">#</th><th>Scope</th><th>Metodo</th><th>URL</th><th class="num">Stato</th>
+              <th class="num">Dimensione</th><th class="num">Hit</th><th>Salvata</th><th>Ultimo hit</th>
+            </tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+          <p id="empty" class="empty" hidden>Nessuna richiesta in cache con questi filtri.</p>
+        </div>
+        <div class="pager">
+          <span id="page-info" class="muted"></span>
+          <button id="prev" class="btn btn-ghost" type="button">‹ Precedenti</button>
+          <button id="next" class="btn btn-ghost" type="button">Successive ›</button>
+        </div>
+      </div>
+
+      <div id="tab-learning" hidden>
+        <p class="muted small learn-intro" id="learn-intro"></p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>Host</th><th>Header</th><th class="num">Risposte uguali</th><th class="num">Diverse</th>
+              <th class="num">Risorse</th><th>Stato</th><th></th>
+            </tr></thead>
+            <tbody id="learn-rows"></tbody>
+          </table>
+          <p id="learn-empty" class="empty" hidden>Ancora nessun confronto: servono richieste alla stessa risorsa con header diversi.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <aside id="drawer" class="drawer" hidden aria-label="Dettaglio richiesta">
+    <div class="drawer-head">
+      <h2 id="d-title">Dettaglio</h2>
+      <div class="drawer-actions">
+        <button id="d-delete" class="btn btn-ghost btn-ghost-danger" type="button">Elimina dalla cache</button>
+        <button id="d-close" class="btn btn-ghost" type="button" aria-label="Chiudi">✕</button>
+      </div>
+    </div>
+    <p id="d-meta" class="muted"></p>
+    <div class="drawer-cols">
+      <section>
+        <h3>Richiesta</h3>
+        <pre class="startline" id="d-req-line"></pre>
+        <table class="headers" id="d-req-headers"></table>
+        <div class="body-meta muted" id="d-req-body-meta"></div>
+        <pre class="body" id="d-req-body"></pre>
+      </section>
+      <section>
+        <h3>Risposta in cache</h3>
+        <pre class="startline" id="d-resp-line"></pre>
+        <table class="headers" id="d-resp-headers"></table>
+        <div class="body-meta muted" id="d-resp-body-meta"></div>
+        <pre class="body" id="d-resp-body"></pre>
+      </section>
+    </div>
+  </aside>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

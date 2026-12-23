@@ -1,0 +1,101 @@
+# Configurazione di ProxyRecon (installata in /etc/proxyrecon/config.toml).
+# Dopo una modifica: sudo systemctl restart proxyrecon
+
+data_dir = "/var/lib/proxyrecon"   # cache.db, CA di mitmproxy (mitmproxy/), proxy.log
+
+[scopes]
+# Stato di ogni scope all'avvio del servizio: "running" (cache attiva),
+# "stopped" (inoltra tutto senza rispondere dalla cache, ma continua a salvare),
+# "off" (non intercettato). Dal pannello si cambiano a caldo.
+host = "off"         # Sistema: tutti i processi dell'host
+docker = "off"       # container Docker (serve la CA nei container per l'HTTPS)
+explicit = "running" # proxy esplicito: solo i tool configurati per usarlo
+
+[proxy]
+explicit_listen = "127.0.0.1"
+explicit_port = 3128       # 0 = disattivato. Non 8080 per non collidere con Burp.
+host_port = 3129           # listener trasparente dello scope Sistema
+docker_port = 3130         # listener trasparente dello scope Docker
+dns_host_port = 3131
+dns_docker_port = 3132
+intercept_ports = [80, 443]
+docker_interfaces = ["docker0", "br-+"]   # "+" = wildcard iptables
+block_quic = true                         # blocca HTTP/3 (UDP 443): i browser ripiegano su TCP
+run_as_user = "proxyrecon"                # il suo traffico è escluso dal redirect
+stream_large_bodies = "10m"               # oltre: streaming, niente cache
+# Opzioni mitmproxy aggiuntive (--set chiave=valore). Esempio: niente MITM per
+# host con certificate pinning:
+# mitmproxy_options = { ignore_hosts = ['^(.+\.)?apple\.com:443$'] }
+mitmproxy_options = {}
+
+[dns]
+enabled = true        # negli scope Sistema e Docker intercetta anche il DNS (porta 53)
+upstream = []         # resolver usati dal proxy; vuoto = quelli di /etc/resolv.conf
+respect_ttl = true    # oltre il TTL del record la risposta viene richiesta di nuovo
+negative_ttl = 60     # TTL per risposte senza record (NXDOMAIN, nessun dato)
+
+[cache]
+methods = []          # metodi messi in cache; vuoto = tutti (anche POST)
+
+# Header esclusi dal confronto tra due richieste. Tutti gli altri, il metodo,
+# l'URL e il body devono coincidere byte per byte.
+ignore_headers = [
+    "host", "connection", "keep-alive", "proxy-connection", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade", "content-length",
+]
+sort_query = true                                     # ?a=1&b=2 uguale a ?b=2&a=1
+ignore_query_params = ["_", "cachebuster", "nocache"] # parametri che cambiano sempre
+
+# Target. Pattern: "example.com", "*.example.com", ".example.com" (dominio e
+# sottodomini), glob, IP o CIDR. Se include non è vuoto, va in cache solo il
+# traffico di quegli host; exclude vince sempre. I file (un pattern per riga,
+# "#" per i commenti) vengono riletti quando cambiano, senza riavvio.
+include_hosts = []
+include_file = ""      # es. "/etc/proxyrecon/target.txt"
+exclude_hosts = [
+    # aggiornamenti e registry: meglio non servirli dalla cache
+    ".kali.org", ".debian.org", ".ubuntu.com", ".docker.io", ".docker.com",
+    "pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "ghcr.io",
+    "*.ocsp.*", "ocsp.*", "crl.*",
+]
+exclude_file = ""
+
+# Scadenza. "" = mai. Formato: 30s, 10m, 2h, 7d. Vince la prima regola che
+# corrisponde (host e/o prefisso del content-type), altrimenti default_ttl.
+default_ttl = ""
+ttl_rules = [
+    # { hosts = ["api.example.com"], ttl = "5m" },
+    # { content_types = ["application/json"], ttl = "1h" },
+]
+
+# Risposte mai salvate (errori temporanei): codici o classi intere. [] = salva tutto.
+# Il DNS non salva mai SERVFAIL e REFUSED.
+skip_status = ["5xx", 429]
+
+coalesce = true          # richieste identiche contemporanee: al target ne parte una sola
+coalesce_timeout = 30.0  # secondi di attesa massima per le richieste accodate
+
+[learning]
+# Impara quali header non cambiano la risposta di un host (es. User-Agent) e
+# smette di considerarli nel confronto. Un header viene appreso dopo min_samples
+# risposte identiche su almeno min_paths risorse diverse, senza alcuna differenza.
+enabled = true
+min_samples = 3
+min_paths = 3
+# Mai appresi: identità, cache condizionale, codifica e header tipici dei test di bypass.
+never_learn = [
+    "cookie", "authorization", "proxy-authorization", "range", "if-range",
+    "if-none-match", "if-modified-since", "if-match", "if-unmodified-since",
+    "accept-encoding", "content-type", "origin", "x-forwarded-for", "x-forwarded-host",
+    "x-forwarded-proto", "x-real-ip", "x-original-url", "x-rewrite-url", "x-http-method-override",
+    "x-api-key", "x-csrf-token", "x-xsrf-token",
+    "forwarded", "x-forwarded", "x-forwarded-server", "x-host", "x-original-host", "x-client-ip",
+    "client-ip", "true-client-ip", "x-originating-ip", "x-remote-ip", "x-remote-addr",
+    "x-cluster-client-ip", "cf-connecting-ip", "x-custom-ip-authorization",
+    "x-http-method", "x-method-override",
+]
+
+[web]
+listen = "127.0.0.1"
+port = 8090
+allowed_hosts = []   # Host header accettati oltre a localhost/127.0.0.1/[::1]

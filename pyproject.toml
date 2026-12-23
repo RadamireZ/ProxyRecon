@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "proxyrecon"
+version = "0.2.0"
+description = "Proxy MITM system-wide con cache delle richieste identiche e pannello web"
+requires-python = ">=3.11"
+dependencies = [
+    "mitmproxy>=12.1,<13",
+    "flask>=3.0",
+]
+
+[project.scripts]
+proxyrecon = "proxyrecon.__main__:main"
+
+[tool.setuptools]
+packages = ["proxyrecon"]
+
+[tool.setuptools.package-data]
+proxyrecon = ["static/*"]
