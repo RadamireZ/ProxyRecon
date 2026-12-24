@@ -35,9 +35,9 @@ class ControllerError(RuntimeError):
     pass
 
 
-def _listeners() -> dict[int, set[str]]:
-    """Porte TCP in LISTEN -> inode dei loro socket, lette da /proc (nessuna connessione di prova)."""
-    found: dict[int, set[str]] = {}
+def _listeners() -> dict[int, set[int]]:
+    """Porte TCP in LISTEN -> uid di chi ascolta, lette da /proc (nessuna connessione di prova)."""
+    found: dict[int, set[int]] = {}
     for name in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
             with open(name) as fh:
@@ -45,27 +45,10 @@ def _listeners() -> dict[int, set[str]]:
                 for line in fh:
                     parts = line.split()
                     if parts[3] == "0A":
-                        found.setdefault(int(parts[1].rsplit(":", 1)[1], 16), set()).add(parts[9])
+                        found.setdefault(int(parts[1].rsplit(":", 1)[1], 16), set()).add(int(parts[7]))
         except OSError:
             pass
     return found
-
-
-def _socket_inodes(pid: int) -> set[str]:
-    """Inode dei socket aperti da un processo."""
-    inodes: set[str] = set()
-    try:
-        fds = os.listdir(f"/proc/{pid}/fd")
-    except OSError:
-        return inodes
-    for fd in fds:
-        try:
-            link = os.readlink(f"/proc/{pid}/fd/{fd}")
-        except OSError:
-            continue
-        if link.startswith("socket:["):
-            inodes.add(link[8:-1])
-    return inodes
 
 
 def _loopback_nameservers() -> list[str]:
@@ -206,10 +189,12 @@ class ProxyController:
             return ""
 
     def _port_owners(self, ports) -> tuple[set[int], set[int]]:
-        """(porte su cui ascolta il motore, porte occupate da altri processi)."""
+        """(porte su cui ascolta il motore, porte occupate da altri). Il motore si riconosce dal suo
+        utente dedicato: leggerne i socket in /proc/<pid>/fd richiederebbe CAP_SYS_PTRACE."""
         listeners = _listeners()
-        mine = _socket_inodes(self.proc.pid) if self.running else set()
-        ours = {p for p in ports if listeners.get(p, set()) & mine}
+        user = self._proxy_user()
+        uid = user.pw_uid if user else os.geteuid()
+        ours = {p for p in ports if self.running and uid in listeners.get(p, ())}
         return ours, {p for p in ports if p in listeners and p not in ours}
 
     def _check_ports_free(self, ports) -> None:
@@ -368,6 +353,11 @@ class ProxyController:
         p = self.cfg.proxy
         ports = ", ".join(map(str, p.intercept_ports))
         dns = " + DNS" if self.cfg.dns.enabled else ""
+        store = Store(self.cfg.db_path)
+        try:
+            target_error = store.meta("target_error") if running else ""  # scritto dal motore
+        finally:
+            store.close()
         describe = {
             "host": f"TCP {ports}{dns}",
             "docker": f"{', '.join(p.docker_interfaces)} · TCP {ports}{dns}",
@@ -383,6 +373,6 @@ class ProxyController:
             "learning": self.cfg.learning.enabled,
             "target": TargetScope(self.cfg.cache).summary(),
             "last_error": self.last_error,
-            "warnings": self.warnings,
+            "warnings": self.warnings + ([target_error] if target_error else []),
             "ca_cert": str(self.cfg.ca_cert_path),
         }

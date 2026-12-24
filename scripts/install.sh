@@ -64,7 +64,7 @@ if [[ -d /run/systemd/system ]]; then
   systemctl daemon-reload
   systemctl enable proxyrecon.service >/dev/null
   systemctl restart proxyrecon.service
-  echo "      proxyrecon.service attivo (il proxy parte fermo: avvialo dal pannello)"
+  echo "      proxyrecon.service attivo (Proxy esplicito acceso; Sistema e Docker si avviano dal pannello)"
 else
   echo "      systemd non disponibile: avvia a mano con"
   echo "      $PREFIX/venv/bin/proxyrecon serve -c $CONF_DIR/config.toml"

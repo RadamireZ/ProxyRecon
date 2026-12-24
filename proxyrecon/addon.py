@@ -6,6 +6,9 @@ listener, e applica lo stato di quello scope:
   stopped  inoltra tutto (nessuna risposta dalla cache), continua a salvare e imparare
   off      listener chiuso: il traffico non arriva al proxy
 
+L'HTTPS verso host fuori target e quello dei programmi che non accettano la CA passa
+intatto, senza essere decifrato (e quindi senza cache).
+
 Gli stati sono scritti dal pannello nel database e letti qui ogni secondo; i
 listener vengono aperti/chiusi a caldo. Tutto l'I/O SQLite gira su un thread dedicato.
 """
@@ -14,17 +17,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import resource
 import time
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
 
-from mitmproxy import ctx, dns, http
+from mitmproxy import ctx, dns, http, tls
 
-from proxyrecon.cachekey import KeyConfig, compute_key, dns_key, request_parts
+from proxyrecon.bodies import readable
+from proxyrecon.cachekey import KeyConfig, ascii_host, compute_key, dns_key, learned_key, request_parts
 from proxyrecon.config import SCOPES, load_config, parse_status_set
 # Importato come modulo: mitmproxy tratta anche le funzioni globali dello script come hook
 # (una funzione "dns_response" importata qui verrebbe chiamata come hook DNS).
-from proxyrecon import flows
+from proxyrecon import clients, flows
 from proxyrecon.rules import TargetScope, TtlPolicy
 from proxyrecon.store import SCHEMA, Cached, Store
 
@@ -33,8 +39,13 @@ log = logging.getLogger("proxyrecon")
 M = "proxyrecon"            # esito: hit | learned_hit | miss | refresh | record
 M_SCOPE = "proxyrecon_scope"
 M_KEY = "proxyrecon_key"
+M_HOST = "proxyrecon_host"
 POLL_SECONDS = 1.0
 LEARNED_REFRESH_SECONDS = 10.0
+CA_BUNDLE = Path("/etc/ssl/certs/ca-certificates.crt")  # quello della macchina, che si monta nei container
+QUICK_CLOSE = 1.0           # secondi: chi chiude così presto, senza una richiesta, può aver rifiutato la CA
+PROBE_SECONDS = 1.0         # attesa massima dell'esito di un'altra connessione dello stesso programma
+LOOKUP_SECONDS = 0.2        # meno di quanto Docker impiega a dare lo stesso indirizzo a un altro container
 
 
 class ProxyReconCache:
@@ -46,12 +57,23 @@ class ProxyReconCache:
         self.target: TargetScope | None = None
         self.ttl: TtlPolicy | None = None
         self.skip_status: frozenset[int] = frozenset()
+        self.skip_text: list[bytes] = []
         self.port_scope: dict[int, str] = {}
         self.states: dict[str, str] = {s: "running" for s in SCOPES}
         self.learned: dict[str, frozenset[str]] = {}
         self.inflight: dict[str, tuple[asyncio.Future, float]] = {}
         self.leaders: dict[str, asyncio.Future] = {}  # flow.id -> future di cui è responsabile
         self.pending = Counter()
+        # nome -> indirizzi, solo da fonti fidate: i resolver del proxy e le connessioni aperte da lui.
+        # Non dal DNS-over-HTTPS: chiunque può rispondere "target.com sono io" e avvelenare la cache.
+        self.addrs: dict[str, set[str]] = {}
+        self.conn_auth: set[str] = set()      # connessioni client autenticate con NTLM/Negotiate
+        self.target_error = ""
+        self.programs: dict[str, dict[str, clients.Program]] = {}  # macchina o container -> impronta -> programma
+        self.handshakes: dict[str, clients.Handshake] = {}         # connessione client -> stato
+        self.probes: dict[tuple[str, str], asyncio.Future] = {}    # programmi mai visti, in prova
+        self.lookups: dict[str, tuple[asyncio.Future, float]] = {}
+        self.ca_version = ""
         self._poll_task: asyncio.Task | None = None
 
     # ---- ciclo di vita ----
@@ -59,6 +81,10 @@ class ProxyReconCache:
     def load(self, loader) -> None:
         loader.add_option("proxyrecon_config", str, "", "File di configurazione ProxyRecon (TOML).")
         loader.add_option("proxyrecon_db", str, "", "Percorso del database della cache.")
+        # Ogni connessione e ogni query DNS usa descrittori di file: con il limite predefinito, 1024, le
+        # migliaia di query di amass bloccavano tutti i tool.
+        limit = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
 
     def configure(self, updated) -> None:
         if "proxyrecon_config" not in updated and "proxyrecon_db" not in updated:
@@ -69,6 +95,7 @@ class ProxyReconCache:
         self.target = TargetScope(cfg.cache)
         self.ttl = TtlPolicy(cfg.cache)
         self.skip_status = parse_status_set(cfg.cache.skip_status)
+        self.skip_text = [t.lower().encode() for t in cfg.cache.skip_text if t]
         self.port_scope = cfg.port_scopes()
         self.executor.submit(self._open, ctx.options.proxyrecon_db or str(cfg.db_path)).result()
 
@@ -86,6 +113,10 @@ class ProxyReconCache:
         self.learned = store.learned_map(lc) if lc.enabled else {}
         store._learned_cache = dict(self.learned)
         self.states = {**self.states, **store.get_states()}
+        self.target_error = self.target.error
+        store.set_meta("target_error", self.target_error)
+        self.ca_version = _ca_version()
+        self.programs = store.tls_programs(self.ca_version)
         self.store = store
         log.info("ProxyRecon cache attiva: %s", db)
 
@@ -117,7 +148,14 @@ class ProxyReconCache:
                     self._apply_modes()
                 self._flush_stats()
                 self.target.reload()
+                if self.target.error != self.target_error:
+                    self.target_error = self.target.error
+                    self._bg(self.store.set_meta, "target_error", self.target_error)
                 self._expire_inflight()
+                ca_version = _ca_version()
+                if await self._db(self.store.changed_elsewhere) or ca_version != self.ca_version:
+                    self.ca_version = ca_version
+                    self.programs = await self._db(self.store.tls_programs, ca_version) or {}
                 if self.cfg.learning.enabled and time.monotonic() - last_learned > LEARNED_REFRESH_SECONDS:
                     last_learned = time.monotonic()
                     learned = await self._db(self.store.learned_map, self.cfg.learning)
@@ -156,15 +194,14 @@ class ProxyReconCache:
             items, self.pending = dict(self.pending), Counter()
             self._bg(self.store.add_stats, items)
 
-    def scope_of(self, flow) -> str:
-        mode = flow.client_conn.proxy_mode
-        return self.port_scope.get(mode.custom_listen_port, "explicit")
+    def scope_of(self, client) -> str:
+        return self.port_scope.get(client.proxy_mode.custom_listen_port, "explicit")
 
     def _expired(self, c: Cached) -> bool:
-        if c.proto == "dns" and self.cfg.dns.respect_ttl:
+        if c.ttl is not None and self.cfg.dns.respect_ttl:  # DNS e DNS-over-HTTPS
             ttl = c.ttl
         else:
-            ttl = self.ttl.ttl_for(c.host, c.content_type)
+            ttl = self.ttl.ttl_for(c.host.partition("@")[0], c.content_type)
         return ttl is not None and time.time() - c.created_at > ttl
 
     def _cacheable(self, req: http.Request) -> bool:
@@ -173,7 +210,31 @@ class ProxyReconCache:
             return False
         if req.raw_content is None:  # body in streaming: non confrontabile
             return False
+        if req.headers.get("user-agent", "").startswith("git/"):  # dalla cache un repository non si aggiornerebbe mai
+            return False
         return "upgrade" not in req.headers  # WebSocket e simili
+
+    def _server(self, flow: http.HTTPFlow) -> str:
+        """Il nome dell'host o, se la connessione va a un indirizzo che non risulta suo (curl --resolve,
+        Host diverso dall'URL), "nome@indirizzo": è un altro server, con altre risposte."""
+        name, dest = ascii_host(flow.request.pretty_host), ascii_host(flow.request.host)
+        return name if dest == name or dest in self.addrs.get(name, ()) else f"{name}@{dest}"
+
+    def _add_addresses(self, name: str, ips: set[str]) -> None:
+        if len(self.addrs) > 50_000:
+            self.addrs.clear()
+        self.addrs.setdefault(ascii_host(name).rstrip("."), set()).update(ips)
+
+    def _connection_auth(self, flow: http.HTTPFlow) -> bool:
+        """NTLM e Negotiate autenticano la connessione, non la richiesta: la challenge è monouso e le
+        risposte successive dipendono da chi è connesso, quindi non si salvano e non si riusano."""
+        if flow.request.headers.get("authorization", "").lower().startswith(("ntlm ", "negotiate ")):
+            self.conn_auth.add(flow.client_conn.id)
+        return flow.client_conn.id in self.conn_auth
+
+    def client_disconnected(self, client) -> None:
+        self.conn_auth.discard(client.id)
+        self._handshake_over(client.id, accepted=False)
 
     def _hit(self, flow, scope: str, proto: str, outcome: str, c: Cached) -> None:
         flow.metadata[M] = outcome
@@ -222,18 +283,96 @@ class ProxyReconCache:
                 fut.set_result(None)
         self.leaders = {fid: fut for fid, fut in self.leaders.items() if not fut.done()}
 
+    # ---- TLS: chi non accetta la CA passa intatto ----
+
+    async def tls_clienthello(self, data: tls.ClientHelloData) -> None:
+        """Intercettare o lasciar passare? Un programma mai visto si prova con una sola connessione, le altre
+        aspettano l'esito: se rifiuta la CA si perde solo quella."""
+        client, server = data.context.client, data.context.server.address
+        if self.store is None or not server:  # senza destinazione è TLS verso il proxy stesso
+            return
+        scope, sni = self.scope_of(client), data.client_hello.sni
+        if sni and not self.target.allows(sni, server[0]):  # senza SNI il nome, forse un target, è solo nell'header Host
+            data.ignore_connection = True
+            self._count(scope, "http", "bypass")
+            return
+        ident, name = await self._identify(scope, client.peername[0])
+        fp, host = clients.fingerprint(data.client_hello), ascii_host(sni or server[0])
+        deadline = time.monotonic() + PROBE_SECONDS
+        while (accepts := clients.accepts(self.programs.get(ident, {}), fp, host)) is None and (ident, fp) in self.probes:
+            if (left := deadline - time.monotonic()) <= 0:
+                break
+            await asyncio.wait([self.probes[ident, fp]], timeout=left)
+        if accepts is False:
+            data.ignore_connection = True
+            self._count(scope, "http", "bypass")
+            self._bg(self.store.tls_note, ident, fp, name, "", 0, 1)
+        elif client.connected:
+            probe = None
+            if accepts is None and (ident, fp) not in self.probes:
+                probe = self.probes[ident, fp] = asyncio.get_running_loop().create_future()
+            self.handshakes[client.id] = clients.Handshake(ident, fp, name, host, probe, time.monotonic())
+
+    async def _identify(self, scope: str, ip: str) -> tuple[str, str]:
+        """(identità, nome) della macchina o del container che si collega."""
+        if scope == "host" or ip.startswith("127.") or ip == "::1":
+            return "host", "Sistema"
+        lookup, at = self.lookups.get(ip, (None, 0.0))
+        if lookup is None or time.monotonic() - at > LOOKUP_SECONDS:
+            lookup = asyncio.ensure_future(asyncio.to_thread(clients.ask, self.cfg.web, ip))
+            self.lookups[ip] = lookup, time.monotonic()
+        try:
+            found = await asyncio.shield(lookup)
+        except Exception:  # pannello non raggiungibile
+            found = None
+        return (found["ident"], found["name"]) if found else ("ip:" + ip, ip)
+
+    def tls_established_client(self, data: tls.TlsData) -> None:
+        if handshake := self.handshakes.get(data.conn.id):
+            handshake.at = time.monotonic()
+
+    def tls_failed_client(self, data: tls.TlsData) -> None:
+        error = data.conn.error or ""
+        # "closed early": se n'è andato prima di vedere il certificato, non dice nulla
+        self._handshake_over(data.conn.id, None if "closed early" in error else False, explicit="disconnected" not in error)
+
+    def requestheaders(self, flow: http.HTTPFlow) -> None:
+        self._handshake_over(flow.client_conn.id, accepted=True)
+
+    def tcp_start(self, flow) -> None:
+        self._handshake_over(flow.client_conn.id, accepted=True)
+
+    def _handshake_over(self, conn_id: str, accepted: bool | None, explicit: bool = False) -> None:
+        """Dopo il certificato il client invia una richiesta (lo accetta), un errore TLS (explicit) o chiude."""
+        h = self.handshakes.pop(conn_id, None)
+        if h is None:
+            return
+        program = self.programs.setdefault(h.ident, {}).setdefault(h.fp, clients.Program())
+        if accepted:
+            program.used.add(h.host)
+            if not program.ok:
+                program.ok = True
+                self._bg(self.store.tls_note, h.ident, h.fp, h.name, "", 1)
+        elif accepted is False and (explicit or time.monotonic() - h.at < QUICK_CLOSE and program.silent_refusal(h.host)):
+            program.refused.add(h.host)
+            self._bg(self.store.tls_note, h.ident, h.fp, h.name, h.host)
+        if h.probe:
+            del self.probes[h.ident, h.fp]
+            h.probe.set_result(None)
+
     # ---- HTTP ----
 
     async def request(self, flow: http.HTTPFlow) -> None:
         if flow.response is not None or self.store is None:
             return
-        scope = self.scope_of(flow)
+        scope = self.scope_of(flow.client_conn)
         flow.metadata[M_SCOPE] = scope
         req = flow.request
-        if not self._cacheable(req) or not self.target.allows(req.pretty_host):
+        if self._connection_auth(flow) or not self._cacheable(req) or not self.target.allows(req.pretty_host, req.host):
             self._count(scope, "http", "bypass")
             return
-        parts = request_parts(req)
+        flow.metadata[M_HOST] = self._server(flow)
+        parts = request_parts(req, flow.metadata[M_HOST])
         key = compute_key(*parts, self.kc)
         flow.metadata[M_KEY] = key
         if self.states.get(scope) != "running":
@@ -252,9 +391,12 @@ class ProxyReconCache:
             return
 
         learned = self.learned.get(parts[2]) if self.cfg.learning.enabled else None
-        if learned:
-            cached = await self._db(self.store.lookup_learned, compute_key(*parts, self.kc, learned))
-            if cached is not None and not self._expired(cached) and cached.status_code not in self.skip_status:
+        lkey = learned_key(*parts, self.kc, learned)
+        if lkey:
+            cached = await self._db(self.store.lookup_learned, lkey, self.kc)
+            # Un accesso negato non si deduce mai: è proprio ciò che un header di bypass può cambiare.
+            if (cached is not None and not self._expired(cached)
+                    and cached.status_code not in self.skip_status | {401, 403}):
                 flow.response = flows.http_response(cached)
                 self._hit(flow, scope, "http", "learned_hit", cached)
                 return
@@ -284,14 +426,29 @@ class ProxyReconCache:
             return
         resp = flow.response
         ok = (resp is not None and not resp.stream and resp.raw_content is not None and resp.status_code != 101
-              and resp.status_code not in self.skip_status)
+              and resp.status_code not in self.skip_status and not self._blocked(resp))
         self._resolve(flow, resp.copy() if ok else None)
         if not ok:
             return
         learning = self.cfg.learning.enabled
-        host = flow.request.pretty_host.lower()
-        entry = flows.http_entry(flow, flow.metadata[M_SCOPE], self.kc, self.learned.get(host) if learning else None)
+        host = flow.metadata[M_HOST]
+        if flow.server_conn.peername and host == ascii_host(flow.request.host):
+            self._add_addresses(host, {flow.server_conn.peername[0]})
+        ttl = None
+        if resp.headers.get("content-type", "").lower().startswith("application/dns-"):  # DNS-over-HTTPS
+            doh = flows.doh_message(resp)
+            ttl = flows.dns_min_ttl(doh, self.cfg.dns.negative_ttl) if doh else self.cfg.dns.negative_ttl
+        entry = flows.http_entry(flow, flow.metadata[M_SCOPE], self.kc, self.learned.get(host) if learning else None,
+                                 host, ttl)
         self._bg(self._save_and_learn, entry, outcome == "refresh", flows.vary_names(resp) if learning else [])
+
+    def _blocked(self, resp: http.Response) -> bool:
+        """Captcha, challenge o limite superato (skip_text), qualunque sia lo status."""
+        if not self.skip_text:
+            return False
+        fields = resp.headers.fields
+        text = b"\n".join([*(k + b": " + v for k, v in fields), b"", readable(resp.raw_content, fields)]).lower()
+        return any(t in text for t in self.skip_text)
 
     def error(self, flow: http.HTTPFlow) -> None:
         self._resolve(flow, None)
@@ -317,7 +474,7 @@ class ProxyReconCache:
     async def dns_request(self, flow: dns.DNSFlow) -> None:
         if flow.response is not None or self.store is None:
             return
-        scope = self.scope_of(flow)
+        scope = self.scope_of(flow.client_conn)
         flow.metadata[M_SCOPE] = scope
         msg = flow.request
         if (not msg.query or msg.op_code != dns.op_codes.QUERY or len(msg.questions) != 1
@@ -344,6 +501,8 @@ class ProxyReconCache:
         self._count(scope, "dns", "miss")
 
     def dns_response(self, flow: dns.DNSFlow) -> None:
+        if flow.response and flow.response.question:
+            self._add_addresses(flow.response.question.name, flows.answered_ips(flow.response))
         outcome = flow.metadata.get(M)
         if outcome not in ("miss", "record", "refresh") or self.store is None or flow.response is None:
             return
@@ -353,6 +512,12 @@ class ProxyReconCache:
             return  # errori temporanei del resolver
         entry = flows.dns_entry(flow, flow.metadata[M_SCOPE], flow.metadata[M_KEY], self.cfg.dns.negative_ttl)
         self._bg(self.store.save, entry, outcome == "refresh")
+
+
+def _ca_version() -> str:
+    """Cambia quando trust-ca.sh aggiunge la CA a quelle della macchina, o se la CA viene rigenerata."""
+    ca = Path(ctx.options.confdir).expanduser() / "mitmproxy-ca-cert.pem"
+    return " ".join(str(p.stat().st_mtime_ns) if p.exists() else "-" for p in (CA_BUNDLE, ca))
 
 
 def _log_failure(fut: Future) -> None:

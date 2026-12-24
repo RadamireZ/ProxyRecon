@@ -75,22 +75,49 @@ Poi riavvia i browser e il daemon Docker (`sudo systemctl restart docker`).
 
 ### Container Docker
 
-Ogni container ha il **proprio** store di CA: senza la CA le sue chiamate HTTPS
-falliscono con un errore di certificato (HTTP e DNS funzionano comunque). Monta
-il bundle dell'host:
+Ogni container ha il **proprio** store di CA. Senza la CA del proxy i tool funzionano, ma
+il loro HTTPS passa **senza cache** (HTTP e DNS sono in cache comunque; vedi
+[Chi non accetta la CA](#chi-non-accetta-la-ca)). Perché ricevano le risposte dalla
+cache, monta l'elenco di CA dell'host, dopo `trust-ca.sh`:
 
 ```yaml
     volumes:
       - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
     environment:
-      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
-      NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt        # Python: httpx
+      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt   # Python: requests
+      NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt  # Node
 ```
 
 (`docker run -v ... -e ...` equivalente; per immagini RHEL/Fedora la destinazione è
-`/etc/pki/tls/certs/ca-bundle.crt`.) Il DNS dei container su reti create con
-`docker network create` passa dal resolver interno di dockerd, cioè dall'host:
-lo intercetta lo scope **Sistema**, non Docker.
+`/etc/pki/tls/certs/ca-bundle.crt`.) Il volume basta a git e ai tool in Go o Rust; le
+variabili servono a Python e Node, che spesso usano un elenco proprio. Provati così: amass,
+assetfinder, findomain, shosubgo, subdominator, subfinder.
+
+Il DNS dei container passa dallo scope Docker, anche sulle reti create con
+`docker network create`. Se però l'host usa un resolver locale (`nameserver 127.0.0.1`),
+su quelle reti è dockerd a interrogarlo: lo vede solo **Sistema**.
+
+## Chi non accetta la CA
+
+Un programma che non si fida della CA del proxy riceverebbe solo errori di certificato.
+Il suo HTTPS passa invece **intatto**, senza essere decifrato: vede il certificato vero e
+funziona, ma senza cache.
+
+- Un programma mai visto viene provato con **una sola connessione**, mentre le altre
+  aspettano l'esito. Se rifiuta la CA quella connessione va persa: rilancia il tool.
+  Succede solo la prima volta, poi ProxyRecon se ne ricorda, anche dopo un riavvio.
+- Il programma si riconosce dalle opzioni TLS che offre (come JA3). Un container si riconosce
+  da immagine, certificati montati e variabili, non dall'indirizzo, che cambia a ogni avvio.
+- Se altrove accetta la CA (certificate pinning) passa solo l'host per cui la rifiuta.
+- La prova si ripete da sola quando `trust-ca.sh` installa la CA, o se al container dai
+  un'altra immagine, altri certificati o altre variabili. Se invece aggiungi la CA a un container
+  già in esecuzione, usa **Riprova** nella tab **HTTPS senza cache** del pannello, che elenca
+  i programmi non intercettati.
+
+Chi non verifica i certificati (`curl -k`, ffuf) viene intercettato anche senza CA.
+Per la stessa impronta, però, `curl -k` e `curl` sono lo stesso programma: se il secondo ha
+rifiutato la CA, passano entrambi.
 
 ## Quando due richieste sono "uguali"
 
@@ -100,48 +127,77 @@ quelli hop-by-hop o del proxy). La query viene normalizzata: l'ordine dei
 parametri non conta (`sort_query`) e i parametri in `ignore_query_params`
 (`_`, `cachebuster`, `nocache`) vengono ignorati.
 
+Conta anche **l'indirizzo contattato**: se è diverso da quelli del nome in `Host`
+(`curl --resolve`, `-H "Host: ..."` verso un altro IP, ricerca dell'origin dietro
+un CDN) è un altro server, e nel pannello compare come `nome@indirizzo`. Negli
+scope Sistema e Docker gli indirizzi di un nome si ricavano dal DNS che passa dal
+proxy: con `[dns] enabled = false`, `/etc/hosts` o un browser in DNS-over-HTTPS non
+sono noti, e ogni IP fa voce a sé.
+
 Per il DNS contano nome (senza distinguere le maiuscole), tipo e classe: la stessa
 domanda rivolta a resolver diversi è la stessa richiesta. La risposta salvata
 riceve l'ID della nuova query e, con `respect_ttl`, scade con il TTL dei record.
 
 Non vanno in cache: WebSocket, Server-Sent Events, corpi oltre 10 MB (passano in
-streaming), errori temporanei (5xx e 429, configurabili con `skip_status`),
-risposte DNS troncate, SERVFAIL e REFUSED, host fuori target. Tutto il resto sì,
+streaming), errori temporanei (5xx e 429, configurabili con `skip_status`), pagine di
+blocco (captcha, challenge, limiti superati, configurabili con `skip_text`),
+risposte DNS troncate, SERVFAIL e REFUSED, connessioni autenticate con NTLM o
+Negotiate, traffico di `git` (un repository non si aggiornerebbe mai), host fuori
+target. Le risposte DNS-over-HTTPS scadono con il TTL dei record. Tutto il resto sì,
 **inclusi POST, errori 4xx come 404 e 403, e redirect**.
 
 ## Apprendimento
 
 Quando la stessa risorsa (stesso metodo, URL e body) arriva con header diversi,
-ProxyRecon confronta le risposte (status, body e header di risposta che
-contano, come `Content-Type` e `Location`):
+ProxyRecon confronta le risposte. Se l'header non conta, smette di considerarlo per
+quell'host, e le richieste servite così sono contate come "da apprendimento".
 
-- **risposta identica**: è un indizio che gli header diversi non contano;
-- **risposta diversa con un solo header diverso**: quell'header conta e non verrà
-  mai appreso per quell'host.
+**`User-Agent`**: i tool di recon lo cambiano a ogni esecuzione, spesso su fonti con un
+solo endpoint e pagine che non sono mai identiche. Viene quindi appreso dopo `min_samples`
+(3) risposte equivalenti, anche sulla stessa risorsa se arrivano ad almeno un minuto
+l'una dall'altra. Equivalenti vuol dire stesso status, stesso tipo e almeno il 90%
+delle parole visibili in comune: script, markup, numeri e ID non contano. È tollerata
+una differenza ogni tre conferme, e un elenco JSON lungo uguale ma con altri elementi (un
+campione casuale, come quello di api.subdomain.center oltre i 500 nomi) non dice nulla.
 
-Un header diventa **ignorato per l'host** dopo `min_samples` (3) risposte
-identiche su almeno `min_paths` (3) risorse diverse e nessuna differenza. Le
-richieste servite così sono contate come "da apprendimento". Tre protezioni:
+**Gli altri header** sono spesso proprio ciò che si sta provando: servono `min_samples`
+risposte identiche (status, body, `Content-Type`, `Location`...) su almeno `min_paths`
+(3) percorsi diversi, senza contare la query, e nessuna differenza. Se cambiano solo
+ID, token o timestamp, il confronto non dice nulla e viene ignorato.
+
+Le protezioni:
 
 - non apprende mai gli header in `never_learn`: cookie, autorizzazione, header
   condizionali e di codifica, e quelli tipici dei test di bypass
   (`X-Forwarded-For`, `X-Original-URL`...);
 - non apprende gli header che il server dichiara in `Vary`;
-- richiede più risorse diverse, quindi un fuzzing di header su un solo
-  endpoint non basta a far apprendere nulla.
+- un fuzzing (tante varianti sulla stessa risorsa in meno di un minuto) non fa
+  apprendere nulla;
+- uno `User-Agent` che è un payload (`${jndi:...}`, SQLi, XSS) o un crawler noto
+  (Googlebot...) arriva sempre al server, e la sua risposta non viene data ad altri;
+- un 401 o 403 non viene mai dedotto: con header diversi la richiesta arriva
+  sempre al server, così un bypass non resta nascosto;
+- dove le risposte salvate di una risorsa differiscono per lo status o per un altro
+  header, la regola appresa non si applica.
 
-Nella tab **Apprendimento** del pannello vedi per ogni host e header i confronti,
-lo stato e il pulsante **Blocca**/**Sblocca**.
+Dopo che un host ha imparato lo `User-Agent`, provarne altri normali su una pagina già
+vista dà la risposta salvata. Per farli arrivare al server usa **Blocca** nella tab
+**Apprendimento** del pannello, dove vedi per ogni host e header i confronti e lo stato,
+oppure lo Stop. Per non apprendere mai lo `User-Agent` aggiungilo a `never_learn`.
 
 ## Target, scadenza, coalescing
 
 - **Target** (`include_hosts`/`include_file`, `exclude_hosts`/`exclude_file`): con
   una lista include non vuota va in cache solo il traffico di quegli host;
   l'esclusione vince sempre. Pattern: `example.com`, `*.example.com`,
-  `.example.com` (dominio e sottodomini), glob, IP, CIDR. I file (un pattern per
-  riga) vengono riletti quando cambiano, senza riavvio. Il config di esempio
+  `.example.com` (dominio e sottodomini), glob, URL, IP, CIDR (in Sistema e Docker
+  valgono anche per i nomi che puntano a quegli IP). I file (un pattern per riga)
+  vengono riletti quando cambiano, senza riavvio, e devono essere leggibili
+  dall'utente `proxyrecon`: finché non lo sono, il pannello avvisa e nulla va in
+  cache. Se spariscono dopo, resta in uso l'ultima versione. Il config di esempio
   esclude già repository e registry (Kali, Debian, Docker Hub, PyPI, npm, OCSP).
-  Il traffico fuori target passa dal proxy ma non viene salvato.
+  Il traffico fuori target passa dal proxy ma non viene salvato; se è HTTPS non viene
+  nemmeno decifrato, e il client vede il certificato vero.
 - **Scadenza** (`default_ttl`, `ttl_rules`): per host e/o content-type, ad esempio
   `{ hosts = ["api.example.com"], ttl = "5m" }`. Una voce scaduta viene richiesta
   di nuovo e aggiornata. Di default nessuna scadenza.
@@ -157,10 +213,14 @@ lo stato e il pulsante **Blocca**/**Sblocca**.
   Stop, fuori target, non cacheabili), hit rate, voci salvate, dati risparmiati.
 - Elenco filtrabile (testo, scope, protocollo, metodo, host, classe di stato, solo
   con hit) con dettaglio completo della richiesta e della risposta.
+- **Apprendimento**: header confrontati e appresi per host. **HTTPS senza cache**: programmi
+  che non accettano la CA.
 - **Svuota** elimina le voci che corrispondono ai filtri (tutte, senza filtri);
   **Elimina** nel dettaglio rimuove una singola voce.
 - **Esporta HAR** esporta le voci filtrate (solo HTTP); **Importa HAR** carica un
   file HAR (ad esempio esportato da un browser) come voci dello scope "Importate".
+  Le richieste annullate e quelle senza body (HAR esportato senza contenuti) sono
+  saltate.
 
 ## Avvertenze
 
@@ -170,8 +230,12 @@ lo stato e il pulsante **Blocca**/**Sblocca**.
   eliminala o imposta un TTL).
 - **Il database contiene traffico in chiaro**: cookie, token, credenziali.
   `/var/lib/proxyrecon` è leggibile solo da root e dall'utente `proxyrecon`.
-- Le app con certificate pinning rifiutano la CA: escludile dal MITM con
-  `mitmproxy_options = { ignore_hosts = ['...'] }`.
+- Un tool che esamina il certificato del server (tlsx, sslscan, testssl) attraverso il proxy
+  può vedere quello di ProxyRecon: usalo con lo scope in Off.
+- I target con certificato non valido (self-signed, scaduto) rispondono **502** anche
+  con `curl -k`, perché è il proxy a verificarli. Per accettarli:
+  `mitmproxy_options = { ssl_insecure = true }`, che però toglie la verifica per
+  tutti i siti.
 - Con Sistema o Docker attivi l'HTTP/3 (UDP 443) è bloccato, così i browser
   ripiegano su TCP e passano dal proxy.
 - Se `/etc/resolv.conf` punta a un resolver locale (es. systemd-resolved

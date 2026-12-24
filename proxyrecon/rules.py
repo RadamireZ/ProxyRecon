@@ -9,6 +9,7 @@ import os
 import re
 from pathlib import Path
 
+from proxyrecon.cachekey import ascii_host
 from proxyrecon.config import CacheConfig
 
 log = logging.getLogger("proxyrecon.rules")
@@ -30,7 +31,7 @@ def parse_ttl(text: str | int | None) -> int | None:
 
 class HostPatterns:
     """Pattern di host: "example.com", "*.example.com", ".example.com" (dominio e
-    sottodomini), glob qualsiasi, IP o CIDR ("10.0.0.0/8")."""
+    sottodomini), glob qualsiasi, IP o CIDR ("10.0.0.0/8"), URL (conta solo l'host)."""
 
     def __init__(self, patterns: list[str]):
         self.globs: list[str] = []
@@ -44,10 +45,9 @@ class HostPatterns:
                 continue
             except ValueError:
                 pass
-            if p.startswith("."):
-                self.globs += [p[1:], "*" + p]
-            else:
-                self.globs.append(p)
+            p = re.sub(r":\d+$", "", p.split("://", 1)[-1].split("/", 1)[0])  # URL o host:porta -> host
+            name = ascii_host(p.removeprefix("."))
+            self.globs += [name, "*." + name] if p.startswith(".") else [name]
 
     def __bool__(self) -> bool:
         return bool(self.globs or self.nets)
@@ -56,7 +56,7 @@ class HostPatterns:
         return len(self.globs) + len(self.nets)
 
     def match(self, host: str) -> bool:
-        host = host.lower().rstrip(".").strip("[]")
+        host = ascii_host(host).rstrip(".").strip("[]")
         if self.nets:
             try:
                 ip = ipaddress.ip_address(host)
@@ -68,28 +68,35 @@ class HostPatterns:
 
 
 class _FileBacked:
-    """Lista da config + file (un pattern per riga). Il file viene riletto quando cambia."""
+    """Lista da config + file (un pattern per riga). Il file viene riletto quando cambia; se smette
+    di essere leggibile resta in uso l'ultima versione letta."""
 
     def __init__(self, inline: list[str], path: str):
         self.inline = inline
         self.path = Path(path) if path else None
         self.mtime: float | None = None
+        self.error = ""
         self.patterns = HostPatterns(inline)
         self.reload()
+
+    @property
+    def ready(self) -> bool:
+        """False se c'è un file configurato che non è mai stato letto."""
+        return self.path is None or self.mtime is not None
 
     def reload(self) -> bool:
         if not self.path:
             return False
         try:
             mtime = os.stat(self.path).st_mtime
-        except OSError:
-            mtime = None
-        if mtime == self.mtime:
+            if mtime == self.mtime:
+                self.error = ""
+                return False
+            lines = self.path.read_text().splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            self.error = f"{self.path}: {getattr(exc, 'strerror', None) or exc}"
             return False
-        self.mtime = mtime
-        lines = self.path.read_text().splitlines() if mtime is not None else []
-        if mtime is None:
-            log.warning("File di target non trovato: %s", self.path)
+        self.mtime, self.error = mtime, ""
         self.patterns = HostPatterns(self.inline + lines)
         return True
 
@@ -102,14 +109,23 @@ class TargetScope:
         self.exclude = _FileBacked(c.exclude_hosts, c.exclude_file)
 
     def reload(self) -> None:
-        if self.include.reload() or self.exclude.reload():
+        if self.include.reload() | self.exclude.reload():
             log.info("Liste target ricaricate: %d inclusi, %d esclusi",
                      len(self.include.patterns), len(self.exclude.patterns))
 
-    def allows(self, host: str) -> bool:
-        if self.exclude.patterns.match(host):
+    @property
+    def error(self) -> str:
+        return "\n".join(
+            f"Lista target non leggibile dal proxy ({'resta in uso l’ultima versione' if f.ready else 'finché non lo è, nulla va in cache'}): {f.error}"
+            for f in (self.include, self.exclude) if f.error)
+
+    def allows(self, *hosts: str) -> bool:
+        """hosts: il nome e, se diverso, l'indirizzo contattato (così valgono anche IP e CIDR)."""
+        if not (self.include.ready and self.exclude.ready):
+            return False  # meglio non salvare nulla che salvare anche ciò che è fuori target
+        if any(self.exclude.patterns.match(h) for h in hosts):
             return False
-        return not self.include.patterns or self.include.patterns.match(host)
+        return not self.include.patterns or any(self.include.patterns.match(h) for h in hosts)
 
     def summary(self) -> dict:
         return {"include": len(self.include.patterns), "exclude": len(self.exclude.patterns)}

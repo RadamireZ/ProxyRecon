@@ -33,6 +33,23 @@ DEFAULT_NEVER_LEARN = [
     "x-http-method", "x-method-override",
 ]
 
+# Testo che riconosce una pagina di blocco: captcha, challenge e limiti superati arrivano
+# anche con 200, 202, 302 o 404. In cache nasconderebbero i risultati veri per sempre.
+DEFAULT_SKIP_TEXT = [
+    "cf-mitigated: challenge",                      # Cloudflare
+    "x-amzn-waf-action:",                           # AWS WAF
+    "emsg=sg_rel", "location: https://www.google.com/sorry/",  # Google
+    "location: https://consent.",                   # muro dei cookie (Google, YouTube): dipende dal paese
+    "bots use duckduckgo too",
+    "x-yandex-captcha:",
+    "ds_svcp.html?logid",                           # Baidu
+    "<title>captcha",                               # Mojeek
+    "anubis_challenge",                             # Startpage e gli altri siti dietro Anubis
+    "netcraft_js_verification_challenge",
+    "apache server at crt.sh",                      # crt.sh sotto carico risponde 404
+    "api count exceeded", "rate limit exceeded",    # HackerTarget, GitHub
+]
+
 
 @dataclass
 class ProxyConfig:
@@ -96,6 +113,8 @@ class CacheConfig:
     coalesce_timeout: float = 30.0
     # Risposte mai salvate: errori temporanei. Codici (429) o classi intere ("5xx").
     skip_status: list = field(default_factory=lambda: ["5xx", 429])
+    # Pagine di blocco mai salvate: testo cercato negli header e nel body della risposta.
+    skip_text: list[str] = field(default_factory=lambda: list(DEFAULT_SKIP_TEXT))
 
 
 @dataclass

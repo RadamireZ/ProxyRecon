@@ -6,7 +6,7 @@ const $ = (id) => document.getElementById(id);
 const PAGE = 50;
 const SCOPES = [
   { id: "host", name: "Sistema", note: "Tutti i processi dell'host (browser, tool, docker daemon)." },
-  { id: "docker", name: "Docker", note: "Container sulle bridge Docker. Serve la CA nel container per l'HTTPS." },
+  { id: "docker", name: "Docker", note: "Container sulle bridge Docker. Senza la CA nel container l'HTTPS funziona, ma senza cache." },
   { id: "explicit", name: "Proxy esplicito", note: "Solo i tool configurati con questo proxy (curl -x, HTTP_PROXY)." },
 ];
 const SCOPE_NAMES = { host: "Sistema", docker: "Docker", explicit: "Esplicito", import: "Importata" };
@@ -55,7 +55,8 @@ async function api(path, method = "GET", body = undefined) {
   if (method === "POST") opts.headers["X-ProxyRecon"] = "1";
   if (body instanceof FormData) opts.body = body;
   else if (body !== undefined) { opts.body = JSON.stringify(body); opts.headers["Content-Type"] = "application/json"; }
-  const res = await fetch(path, opts);
+  let res;
+  try { res = await fetch(path, opts); } catch (e) { return { error: "Pannello non raggiungibile", offline: true }; }
   const data = await res.json().catch(() => ({}));
   if (!res.ok && !data.error) data.error = `HTTP ${res.status}`;
   return data;
@@ -132,7 +133,7 @@ function renderStatus(s) {
 async function busyCall(path) {
   if (state.busy) return;
   state.busy = true;
-  if (state.status) renderScopes(state.status, {});
+  if (state.status) renderScopes(state.status, lastPerScope);
   try {
     const res = await api(path, "POST");
     if (res.status) renderStatus(res.status);
@@ -179,7 +180,7 @@ async function refreshEntries() {
       el("td", { class: "num", text: it.id }),
       el("td", { text: SCOPE_NAMES[it.scope] || it.scope }),
       el("td", { class: "method", text: it.method }),
-      el("td", { class: "url", text: it.url }),
+      el("td", { class: "url", text: it.url + (it.host.includes("@") ? `  → ${it.host.split("@")[1]}` : "") }),
       el("td", { class: "num", text: it.proto === "dns" ? it.reason : it.status_code }),
       el("td", { class: "num", text: fmtBytes(it.resp_size) }),
       el("td", { class: "num", text: nf.format(it.hits) }),
@@ -238,7 +239,8 @@ async function refreshLearning() {
   if (data.error) return;
   $("learn-intro").textContent = data.enabled
     ? `Se la stessa risorsa viene richiesta con header diversi e la risposta resta identica, quell'header è un indizio di irrilevanza per l'host. ` +
-      `Dopo ${data.min_samples} risposte uguali su almeno ${data.min_paths} risorse diverse, e nessuna differenza, l'header viene ignorato nel confronto (le risposte servite così contano come "da apprendimento").`
+      `Dopo ${data.min_samples} risposte uguali su almeno ${data.min_paths} percorsi diversi, e nessuna differenza, l'header viene ignorato nel confronto (le risposte servite così contano come "da apprendimento"). ` +
+      `Allo User-Agent bastano ${data.min_samples} risposte con lo stesso testo, anche sulla stessa risorsa, ad almeno un minuto l'una dall'altra. Un 401 o 403 non viene mai dedotto.`
     : "Apprendimento disattivato nel config ([learning] enabled = false).";
   const rows = data.rules.map((r) => {
     const [cls, icon, label] = LEARN_UI[r.status] || LEARN_UI.candidate;
@@ -259,6 +261,27 @@ async function refreshLearning() {
   });
   $("learn-rows").replaceChildren(...rows);
   $("learn-empty").hidden = data.rules.length > 0;
+}
+
+// ---- programmi che non accettano la CA ----
+
+async function refreshTls() {
+  const programs = await api("/api/tls");
+  if (programs.error) return;
+  $("tls-rows").replaceChildren(...programs.map((p) => {
+    // Chi ha accettato la CA altrove la rifiuta solo per questi host; gli altri passano sempre.
+    const hosts = p.ok ? `solo ${p.hosts.slice(0, 5).join(", ")}${p.hosts.length > 5 ? ` e altri ${p.hosts.length - 5}` : ""}` : "tutti";
+    return el("tr", {},
+      el("td", { class: "url", text: p.name }),
+      el("td", { class: "url", text: hosts }),
+      el("td", { class: "num", text: nf.format(p.passed) }),
+      el("td", { text: fmtTime(p.last_at) }),
+      el("td", {}, el("button", {
+        class: "btn btn-ghost btn-sm", type: "button", text: "Riprova",
+        on: { click: async () => { await api("/api/tls/forget", "POST", { ident: p.ident, fp: p.fp }); refreshTls(); } },
+      })));
+  }));
+  $("tls-empty").hidden = programs.length > 0;
 }
 
 // ---- dettaglio ----
@@ -317,11 +340,18 @@ async function deleteDetail() {
 
 async function refresh() {
   const s = await api("/api/status");
+  if (s.offline) {
+    $("engine-pill").className = "pill pill-off";
+    $("engine-pill").querySelector(".pill-icon").textContent = "○";
+    $("engine-pill").querySelector(".pill-text").textContent = "Pannello non raggiungibile: dati non aggiornati";
+    return;
+  }
   if (!s.error) renderStatus(s);
   await refreshStats();
   if (state.status && !state.busy) renderScopes(state.status, lastPerScope);
   if (state.tab === "cache" && state.offset === 0) await refreshEntries();
   if (state.tab === "learning") await refreshLearning();
+  if (state.tab === "tls") await refreshTls();
 }
 
 function filtersChanged() { state.offset = 0; refreshStats(); refreshEntries(); refreshHosts(); }
@@ -352,6 +382,7 @@ for (const tab of document.querySelectorAll(".tab")) {
     }
     $("tab-cache").hidden = state.tab !== "cache";
     $("tab-learning").hidden = state.tab !== "learning";
+    $("tab-tls").hidden = state.tab !== "tls";
     refresh();
   });
 }

@@ -50,6 +50,7 @@
       <div class="tabs" role="tablist">
         <button class="tab active" role="tab" data-tab="cache" aria-selected="true" type="button">Richieste in cache</button>
         <button class="tab" role="tab" data-tab="learning" aria-selected="false" type="button">Apprendimento</button>
+        <button class="tab" role="tab" data-tab="tls" aria-selected="false" type="button">HTTPS senza cache</button>
       </div>
 
       <div id="tab-cache">
@@ -94,11 +95,26 @@
           <table>
             <thead><tr>
               <th>Host</th><th>Header</th><th class="num">Risposte uguali</th><th class="num">Diverse</th>
-              <th class="num">Risorse</th><th>Stato</th><th></th>
+              <th class="num" title="Percorsi diversi e, per lo User-Agent, ripetizioni nel tempo">Prove</th><th>Stato</th><th></th>
             </tr></thead>
             <tbody id="learn-rows"></tbody>
           </table>
           <p id="learn-empty" class="empty" hidden>Ancora nessun confronto: servono richieste alla stessa risorsa con header diversi.</p>
+        </div>
+      </div>
+
+      <div id="tab-tls" hidden>
+        <p class="muted small learn-intro">Questi programmi non si fidano della CA del proxy: il loro HTTPS passa intatto, quindi funzionano ma senza cache.
+          Perché ricevano le risposte dalla cache devono accettare la CA: sulla macchina la installa scripts/trust-ca.sh, nei container si monta con un volume e tre variabili (nel README, "Container Docker").
+          Fatto questo la prova si ripete da sola. <b>Riprova</b> serve se hai aggiunto la CA a un container già in esecuzione.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>Programma</th><th>Host</th><th class="num" title="Connessioni HTTPS non intercettate">Connessioni</th><th>Ultima</th><th></th>
+            </tr></thead>
+            <tbody id="tls-rows"></tbody>
+          </table>
+          <p id="tls-empty" class="empty" hidden>Finora tutti i programmi hanno accettato la CA.</p>
         </div>
       </div>
     </section>

@@ -1,9 +1,10 @@
 """Impronte delle richieste.
 
-- key:  chiave esatta. Coincide se metodo, schema, host, porta, path+query
-        (normalizzata), body e header (esclusi quelli ignorati) coincidono.
+- key:  chiave esatta. Coincide se metodo, schema, host (e indirizzo, se non è
+        quello dell'host), porta, path+query (normalizzata), body e header
+        (esclusi quelli ignorati) coincidono.
 - lkey: come key, escludendo anche gli header che l'apprendimento ha scoperto
-        irrilevanti per quell'host.
+        irrilevanti per quell'host (learned_key).
 - rkey: la "risorsa" (key senza header): raggruppa le richieste da confrontare
         per l'apprendimento.
 """
@@ -11,6 +12,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from typing import Iterable
 from urllib.parse import unquote_to_bytes
@@ -24,6 +26,17 @@ RESPONSE_COMPARE_HEADERS = (
     b"access-control-allow-origin", b"access-control-allow-credentials",
     b"www-authenticate", b"content-disposition", b"content-range",
 )
+
+AGENT = "user-agent"
+# Lo User-Agent di un client qualsiasi: parole, prodotto/versione e commenti tra parentesi, anche
+# con una coppia interna dopo uno spazio: "(Linux; Android 12; Pixel 4a (5G))".
+# Un payload (${jndi:...}, ' OR 1=1, SLEEP(5), () { :; };) non lo è.
+_TEXT = rb"[\w .,;:/+@&-]"
+_PART = (rb"(?:[\w.+-]+(?:/[\w.+-]+)?|Silk-Accelerated=\w+|\[" + _TEXT + rb"*\]"
+         rb"|\((?:" + _TEXT + rb"|(?<= )\(" + _TEXT + rb"*\))*\))")
+_CLIENT = re.compile(_PART + rb"(?: +" + _PART + rb")*")
+# Chi si presenta come loro lo fa apposta: cloaking, WAF che li lasciano passare.
+_CRAWLER = re.compile(rb"(?i)googlebot|bingbot|yandex|baidu|duckduckbot|slurp|facebookexternalhit")
 
 
 @dataclass(frozen=True)
@@ -43,7 +56,7 @@ class KeyConfig:
     def fingerprint(self) -> str:
         """Cambia quando cambiano le regole della chiave: le chiavi salvate vanno ricalcolate."""
         return hashlib.sha256(repr((
-            sorted(self.ignore_headers), self.sort_query, sorted(self.ignore_query_params), 2,
+            sorted(self.ignore_headers), self.sort_query, sorted(self.ignore_query_params), 3,
         )).encode()).hexdigest()[:16]
 
 
@@ -94,9 +107,35 @@ def compute_key(method, scheme, host, port, path, headers: Headers, body, kc: Ke
     return h.hexdigest()
 
 
-def request_parts(req) -> tuple:
-    """(method, scheme, host, port, path, headers, body) da una mitmproxy.http.Request."""
-    return (req.method, req.scheme, req.pretty_host.lower(), req.port, req.data.path,
+def ordinary_agent(headers: Headers) -> bool:
+    """False se lo User-Agent è lì per ottenere qualcosa: un payload o un crawler noto."""
+    agents = [v for k, v in headers if k.lower() == b"user-agent"]
+    return len(agents) < 2 and all(_CLIENT.fullmatch(v) and not _CRAWLER.search(v) for v in agents)
+
+
+def learned_key(method, scheme, host, port, path, headers: Headers, body, kc: KeyConfig,
+                learned: Iterable[str] | None) -> str | None:
+    """Chiave senza gli header appresi. None se non ce ne sono, o se lo User-Agent è tra quelli appresi
+    ma non è ordinario: quella richiesta deve sempre arrivare al server."""
+    if not learned or (AGENT in learned and not ordinary_agent(headers)):
+        return None
+    return compute_key(method, scheme, host, port, path, headers, body, kc, learned)
+
+
+def ascii_host(host: str) -> str:
+    """Nome in minuscolo e in punycode: lo stesso host arriva come "münchen.de" dal DNS e
+    come "xn--mnchen-3ya.de" nell'header Host."""
+    host = host.lower()
+    try:
+        return host if host.isascii() else host.encode("idna").decode()
+    except UnicodeError:
+        return host
+
+
+def request_parts(req, host: str = "") -> tuple:
+    """(method, scheme, host, port, path, headers, body) da una mitmproxy.http.Request.
+    host: "nome@indirizzo" quando la connessione va altrove rispetto a quel nome."""
+    return (req.method, req.scheme, host or ascii_host(req.pretty_host), req.port, req.data.path,
             req.headers.fields, req.raw_content or b"")
 
 

@@ -8,7 +8,7 @@ data_dir = "/var/lib/proxyrecon"   # cache.db, CA di mitmproxy (mitmproxy/), pro
 # "stopped" (inoltra tutto senza rispondere dalla cache, ma continua a salvare),
 # "off" (non intercettato). Dal pannello si cambiano a caldo.
 host = "off"         # Sistema: tutti i processi dell'host
-docker = "off"       # container Docker (serve la CA nei container per l'HTTPS)
+docker = "off"       # container Docker (senza la CA nel container l'HTTPS passa, ma senza cache)
 explicit = "running" # proxy esplicito: solo i tool configurati per usarlo
 
 [proxy]
@@ -31,7 +31,7 @@ mitmproxy_options = {}
 [dns]
 enabled = true        # negli scope Sistema e Docker intercetta anche il DNS (porta 53)
 upstream = []         # resolver usati dal proxy; vuoto = quelli di /etc/resolv.conf
-respect_ttl = true    # oltre il TTL del record la risposta viene richiesta di nuovo
+respect_ttl = true    # oltre il TTL del record la risposta viene richiesta di nuovo (anche DNS-over-HTTPS)
 negative_ttl = 60     # TTL per risposte senza record (NXDOMAIN, nessun dato)
 
 [cache]
@@ -48,8 +48,11 @@ ignore_query_params = ["_", "cachebuster", "nocache"] # parametri che cambiano s
 
 # Target. Pattern: "example.com", "*.example.com", ".example.com" (dominio e
 # sottodomini), glob, IP o CIDR. Se include non è vuoto, va in cache solo il
-# traffico di quegli host; exclude vince sempre. I file (un pattern per riga,
-# "#" per i commenti) vengono riletti quando cambiano, senza riavvio.
+# traffico di quegli host; exclude vince sempre. I file (un pattern o URL per riga,
+# "#" per i commenti) vengono riletti quando cambiano, senza riavvio. L'HTTPS degli host
+# fuori target passa intatto, senza essere decifrato. I file devono essere
+# leggibili dall'utente proxyrecon (non in una home 0700): finché non lo sono, il
+# pannello avvisa e nulla va in cache.
 include_hosts = []
 include_file = ""      # es. "/etc/proxyrecon/target.txt"
 exclude_hosts = [
@@ -72,13 +75,36 @@ ttl_rules = [
 # Il DNS non salva mai SERVFAIL e REFUSED.
 skip_status = ["5xx", 429]
 
+# Pagine di blocco, mai salvate: captcha, challenge e limiti superati, che i siti servono
+# anche con 200, 202, 302 o 404. È testo cercato negli header e nei primi 256 KB del body
+# (maiuscole indifferenti): aggiungi quello delle fonti che usi. [] = salva tutto. Vale per
+# le risposte nuove: quelle già in cache si eliminano dal pannello.
+skip_text = [
+    "cf-mitigated: challenge",                      # Cloudflare
+    "x-amzn-waf-action:",                           # AWS WAF
+    "emsg=sg_rel", "location: https://www.google.com/sorry/",  # Google
+    "location: https://consent.",                   # muro dei cookie (Google, YouTube): dipende dal paese
+    "bots use duckduckgo too",
+    "x-yandex-captcha:",
+    "ds_svcp.html?logid",                           # Baidu
+    "<title>captcha",                               # Mojeek
+    "anubis_challenge",                             # Startpage e gli altri siti dietro Anubis
+    "netcraft_js_verification_challenge",
+    "apache server at crt.sh",                      # crt.sh sotto carico risponde 404
+    "api count exceeded", "rate limit exceeded",    # HackerTarget, GitHub
+]
+
 coalesce = true          # richieste identiche contemporanee: al target ne parte una sola
 coalesce_timeout = 30.0  # secondi di attesa massima per le richieste accodate
 
 [learning]
 # Impara quali header non cambiano la risposta di un host (es. User-Agent) e
 # smette di considerarli nel confronto. Un header viene appreso dopo min_samples
-# risposte identiche su almeno min_paths risorse diverse, senza alcuna differenza.
+# risposte identiche su almeno min_paths percorsi diversi (la query non conta), senza
+# alcuna differenza. Allo User-Agent, che i tool cambiano a ogni esecuzione, bastano
+# min_samples risposte con lo stesso testo, anche sulla stessa risorsa se arrivano ad
+# almeno un minuto l'una dall'altra: aggiungilo a never_learn per non apprenderlo mai.
+# Un 401/403 non viene mai dedotto: va sempre chiesto al server.
 enabled = true
 min_samples = 3
 min_paths = 3

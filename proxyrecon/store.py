@@ -9,12 +9,19 @@ import time
 from dataclasses import astuple, dataclass, fields
 from pathlib import Path
 
-from proxyrecon.cachekey import KeyConfig, compute_key, normalized_headers, resource_key
+from proxyrecon.bodies import readable, same_but_random, same_text
+from proxyrecon.cachekey import (AGENT, RESPONSE_COMPARE_HEADERS, KeyConfig, compute_key, learned_key,
+                                 normalized_headers, ordinary_agent, resource_key)
+from proxyrecon.clients import Program
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 COUNTERS = ("hit", "learned_hit", "miss", "bypass", "bytes_saved")
 VARY_MARK = "__vary__"
 USER_MARK = "__user__"
+REPEAT_MARK = "repeat:"   # stessa risorsa richiesta di nuovo, più tardi, con un altro User-Agent
+REPEAT_AFTER = 60         # secondi: prima è una raffica (un fuzzing), non una ripetizione
+STALE_AFTER = 3600        # secondi: poi una differenza può venire dalla pagina, non dallo User-Agent
+CHANGING = 5              # risposte diverse tra loro: la risorsa cambia da sola, inutile confrontarla ancora
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -60,6 +67,13 @@ CREATE TABLE IF NOT EXISTS learn_obs (
     host TEXT NOT NULL, header TEXT NOT NULL, rkey TEXT NOT NULL,
     same INTEGER NOT NULL DEFAULT 0, diff INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (host, header, rkey)
+);
+-- Programmi e CA del proxy. host = '': il programma (ok = l'ha accettata, passed = connessioni non intercettate);
+-- altrimenti: un host per cui l'ha rifiutata.
+CREATE TABLE IF NOT EXISTS tls_clients (
+    ident TEXT NOT NULL, fp TEXT NOT NULL, host TEXT NOT NULL, name TEXT NOT NULL,
+    ok INTEGER NOT NULL, passed INTEGER NOT NULL, last_at REAL NOT NULL,
+    PRIMARY KEY (ident, fp, host)
 );
 """
 
@@ -167,6 +181,7 @@ class Store:
         self.conn.execute("PRAGMA busy_timeout=10000")
         self.conn.row_factory = sqlite3.Row
         self._learned_cache: dict[str, frozenset[str]] = {}
+        self._data_version: int | None = None
 
     @classmethod
     def initialize(cls, path: str | Path, owner_uid: int | None = None, owner_gid: int | None = None) -> None:
@@ -187,8 +202,9 @@ class Store:
                         p.rename(str(p) + ".v1.bak")
         store = cls(path)
         store.conn.executescript(SCHEMA)
-        store.conn.execute("INSERT OR IGNORE INTO meta (k, v) VALUES ('schema', ?)", (SCHEMA_VERSION,))
-        store.conn.commit()
+        if store.meta("schema") != SCHEMA_VERSION:  # le prove raccolte con le vecchie regole di confronto non valgono più
+            store.conn.execute("DELETE FROM learn_obs WHERE rkey NOT IN (?, ?)", (VARY_MARK, USER_MARK))
+            store.set_meta("schema", SCHEMA_VERSION)
         store.close()
         if owner_uid is not None and os.geteuid() == 0:
             for suffix in ("", "-wal", "-shm"):
@@ -225,9 +241,19 @@ class Store:
     def lookup(self, key: str) -> Cached | None:
         return _cached(self.conn.execute(_LOOKUP + "WHERE key = ?", (key,)).fetchone())
 
-    def lookup_learned(self, lkey: str) -> Cached | None:
-        return _cached(self.conn.execute(_LOOKUP + "WHERE lkey = ? ORDER BY created_at DESC, id DESC LIMIT 1",
-                                         (lkey,)).fetchone())
+    def lookup_learned(self, lkey: str, kc: KeyConfig) -> Cached | None:
+        """La voce più recente a meno degli header appresi. Nessuna se le voci salvate non concordano: su
+        quella risorsa gli header appresi contano. Se cambia solo lo User-Agent basta lo stesso status:
+        le pagine dinamiche non sono mai identiche."""
+        hashes, statuses = self.conn.execute(
+            "SELECT COUNT(DISTINCT resp_hash), COUNT(DISTINCT status_code) FROM entries WHERE lkey = ?", (lkey,)).fetchone()
+        if hashes > 1:
+            others = {str(normalized_headers(decode_headers(r[0]), kc.ignore_headers | {AGENT})) for r in self.conn.execute(
+                "SELECT req_headers FROM entries WHERE lkey = ? ORDER BY id DESC LIMIT 50", (lkey,))}
+            if statuses > 1 or len(others) > 1:
+                return None
+        return _cached(self.conn.execute(
+            _LOOKUP + "WHERE lkey = ? ORDER BY created_at DESC, id DESC LIMIT 1", (lkey,)).fetchone())
 
     def record_hit(self, entry_id: int) -> None:
         with self.conn:
@@ -299,7 +325,17 @@ class Store:
             if entry_id is not None:
                 return self.conn.execute("DELETE FROM entries WHERE id = ?", (entry_id,)).rowcount
             where, params = build_filter(f or {})
-            return self.conn.execute(f"DELETE FROM entries {where}", params).rowcount
+            deleted = self.conn.execute(f"DELETE FROM entries {where}", params).rowcount
+        self._shrink()
+        return deleted
+
+    def _shrink(self) -> None:
+        """Restituisce lo spazio al disco se il file è quasi vuoto. Riscrive solo ciò che resta:
+        oltre 256 MB terrebbe bloccato il motore troppo a lungo."""
+        free, total, size = (self.conn.execute(f"PRAGMA {p}").fetchone()[0] for p in ("freelist_count", "page_count", "page_size"))
+        if free > total / 2 and (total - free) * size < 256 * 2**20:
+            self.conn.execute("VACUUM")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     def hosts(self, f: dict) -> list[dict]:
         where, params = build_filter({**f, "host": ""})
@@ -309,29 +345,46 @@ class Store:
     # ---- apprendimento ----
 
     def observe(self, e: NewEntry, kc: KeyConfig, never_learn: set[str], vary: list[str]) -> None:
-        """Confronta la nuova risposta con quelle della stessa risorsa ottenute con header diversi.
-        Risposta uguale -> ogni header diverso è un indizio di irrilevanza.
-        Risposta diversa con un solo header diverso -> quell'header conta."""
-        updates: dict[tuple[str, str], list[int]] = {}
-        mine = _header_map(decode_headers(e.req_headers), kc)
-        for cand in self.conn.execute(
-                "SELECT req_headers, resp_hash FROM entries WHERE rkey = ? AND key != ? AND proto = 'http' "
-                "ORDER BY id DESC LIMIT 20", (e.rkey, e.key)):
-            other = _header_map(decode_headers(cand["req_headers"]), kc)
+        """Confronta la nuova risposta con l'ultima ottenuta per la stessa risorsa con altri header.
+        Uguale -> ogni header diverso è un indizio di irrilevanza.
+        Diversa con un solo header diverso -> quell'header conta, se non è la pagina a cambiare da sola."""
+        now = time.time()
+        endpoint = resource_key(e.method, e.scheme, e.host, e.port, e.path.partition(b"?")[0], b"", kc)
+        fields = decode_headers(e.req_headers)
+        mine, ordinary = _header_map(fields, kc), ordinary_agent(fields)
+        rows = self.conn.execute(
+            "SELECT id, created_at, req_headers, resp_hash FROM entries WHERE rkey = ? AND key != ? AND proto = 'http' "
+            "ORDER BY id DESC LIMIT 20", (e.rkey, e.key)).fetchall()
+        changing = len({r["resp_hash"] for r in rows}) > CHANGING
+        judged: set[str] = set()
+        updates = []
+        for cand in rows:
+            fields = decode_headers(cand["req_headers"])
+            other = _header_map(fields, kc)
             differing = [n for n in mine.keys() | other.keys() if mine.get(n) != other.get(n)]
-            if not differing or len(differing) > 4:
+            names = [n for n in differing if n not in never_learn and n not in judged
+                     and (n != AGENT or (ordinary and ordinary_agent(fields)))]  # payload e crawler non fanno testo
+            if not names or len(differing) > 4:
                 continue
-            learnable = [n for n in differing if n not in never_learn]
             if cand["resp_hash"] == e.resp_hash:
-                for n in learnable:
-                    updates.setdefault((n, e.rkey), [0, 0])[0] += 1
-            elif len(differing) == 1 and learnable:
-                updates.setdefault((learnable[0], e.rkey), [0, 0])[1] += 1
+                same = True
+            elif len(differing) > 1 or changing:
+                continue
+            else:
+                same = self._compare(cand["id"], e, names[0])
+            judged.update(names)
+            for n in names:
+                age, unit = now - cand["created_at"], endpoint
+                if n == AGENT and same and age >= REPEAT_AFTER:
+                    unit = REPEAT_MARK + e.key
+                if same is None or (n == AGENT and not same and age > STALE_AFTER):
+                    continue
+                updates.append((e.host, n, unit, int(same), int(not same)))
         with self.conn:
             self.conn.executemany(
                 "INSERT INTO learn_obs (host, header, rkey, same, diff) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(host, header, rkey) DO UPDATE SET same = same + excluded.same, diff = diff + excluded.diff",
-                [(e.host, n, rk, s, d) for (n, rk), (s, d) in updates.items()],
+                updates,
             )
             # Il server dichiara (Vary) che la risposta dipende da questi header: mai irrilevanti.
             self.conn.executemany(
@@ -339,14 +392,36 @@ class Store:
                 [(e.host, v, VARY_MARK) for v in vary],
             )
 
+    def _compare(self, entry_id: int, e: NewEntry, header: str) -> bool | None:
+        """Due risposte non identiche dicono qualcosa sull'header? True: è irrilevante. False: conta.
+        None: non si può dire. Per lo User-Agent basta lo stesso testo; per gli altri header, che possono
+        essere un test, una differenza conta sempre, tranne ID e token che cambiano a ogni risposta."""
+        old = self.conn.execute("SELECT status_code, content_type, resp_headers, resp_body FROM entries WHERE id = ?",
+                                (entry_id,)).fetchone()
+        if old is None:  # cancellata dal pannello in questo momento
+            return None
+        kind = [c.partition(";")[0].strip().lower() for c in (old["content_type"], e.content_type)]
+        if old["status_code"] != e.status_code or kind[0] != kind[1]:
+            return False
+        shown = (b"location",) if header == AGENT else RESPONSE_COMPARE_HEADERS
+        (head_a, a), (head_b, b) = (
+            (b"\n".join(v for k, v in sorted(headers) if k.lower() in shown), readable(body or b"", headers))
+            for headers, body in ((decode_headers(old["resp_headers"]), old["resp_body"]),
+                                  (decode_headers(e.resp_headers), e.resp_body)))
+        if not same_but_random(head_a, head_b):
+            return False
+        if header == AGENT:
+            same = same_text(a, b)
+            if same is None and head_a:  # un redirect verso lo stesso posto, senza testo
+                return True
+            # Un elenco lungo uguale ma con altri elementi: un campione casuale (api.subdomain.center oltre i 500 nomi)
+            sample = same is False and kind[0] == "application/json" and abs(len(a) - len(b)) < 0.1 * len(a)
+            return None if sample else same
+        return None if same_but_random(a, b) else False
+
     def learned_for(self, host: str, lc) -> frozenset[str]:
-        never = set(lc.never_learn)
-        rows = self.conn.execute(
-            "SELECT header, SUM(same) s, SUM(diff) d, SUM(same > 0) p FROM learn_obs WHERE host = ? GROUP BY header",
-            (host,))
-        return frozenset(r["header"] for r in rows
-                         if r["s"] >= lc.min_samples and r["p"] >= lc.min_paths and r["d"] == 0
-                         and r["header"] not in never)
+        return frozenset(r["header"] for r in self.conn.execute(_EVIDENCE + "WHERE host = ? GROUP BY header", (host,))
+                         if _status(r, lc) == "learned")
 
     def learned_map(self, lc) -> dict[str, frozenset[str]]:
         hosts = [r[0] for r in self.conn.execute("SELECT DISTINCT host FROM learn_obs")]
@@ -367,35 +442,16 @@ class Store:
             "WHERE host = ? AND proto = 'http'", (host,)).fetchall()
         updates = []
         for r in rows:
-            lkey = (compute_key(r["method"], r["scheme"], r["host"], r["port"], r["path"],
-                                decode_headers(r["req_headers"]), r["req_body"] or b"", kc, learned)
-                    if learned else None)
+            lkey = learned_key(r["method"], r["scheme"], r["host"], r["port"], r["path"],
+                               decode_headers(r["req_headers"]), r["req_body"] or b"", kc, learned)
             updates.append((lkey, r["id"]))
         with self.conn:
             self.conn.executemany("UPDATE entries SET lkey = ? WHERE id = ?", updates)
 
     def learning_rules(self, lc) -> list[dict]:
-        never = set(lc.never_learn)
-        out = []
-        for r in self.conn.execute(
-                "SELECT host, header, SUM(same) s, SUM(diff) d, SUM(same > 0) p, "
-                "SUM(rkey = ?) vary, SUM(rkey = ?) user FROM learn_obs GROUP BY host, header ORDER BY host, header",
-                (VARY_MARK, USER_MARK)):
-            if r["user"]:
-                status = "blocked_user"
-            elif r["vary"]:
-                status = "blocked_vary"
-            elif r["d"] > 0:
-                status = "relevant"
-            elif r["header"] in never:
-                status = "never"
-            elif r["s"] >= lc.min_samples and r["p"] >= lc.min_paths:
-                status = "learned"
-            else:
-                status = "candidate"
-            out.append({"host": r["host"], "header": r["header"], "same": r["s"], "diff": r["d"] - r["vary"] - r["user"],
-                        "paths": r["p"], "status": status})
-        return out
+        return [{"host": r["host"], "header": r["header"], "same": r["s"], "diff": r["d"] - r["vary"] - r["user"],
+                 "paths": r["p"], "status": _status(r, lc)}
+                for r in self.conn.execute(_EVIDENCE + "GROUP BY host, header ORDER BY host, header")]
 
     def set_user_block(self, host: str, header: str, blocked: bool) -> None:
         with self.conn:
@@ -404,6 +460,48 @@ class Store:
                                   (host, header, USER_MARK))
             else:
                 self.conn.execute("DELETE FROM learn_obs WHERE host = ? AND header = ? AND rkey = ?", (host, header, USER_MARK))
+
+    # ---- programmi che non accettano la CA ----
+
+    def tls_programs(self, ca_version: str) -> dict[str, dict[str, Program]]:
+        """Macchina o container -> impronta -> programma. Con un'altra CA, o un altro elenco di CA fidate,
+        chi rifiutava può accettare: si ricomincia da capo."""
+        if self.meta("ca_version") != ca_version:
+            with self.conn:
+                self.conn.execute("DELETE FROM tls_clients")
+            self.set_meta("ca_version", ca_version)
+        out: dict[str, dict[str, Program]] = {}
+        for r in self.conn.execute("SELECT ident, fp, host, ok FROM tls_clients"):
+            program = out.setdefault(r["ident"], {}).setdefault(r["fp"], Program())
+            if r["host"]:
+                program.refused.add(r["host"])
+            else:
+                program.ok = bool(r["ok"])
+        return out
+
+    def changed_elsewhere(self) -> bool:
+        """Un altro processo (il pannello) ha scritto nel database dall'ultima chiamata?"""
+        previous, self._data_version = self._data_version, self.conn.execute("PRAGMA data_version").fetchone()[0]
+        return previous != self._data_version
+
+    def tls_note(self, ident: str, fp: str, name: str, host: str = "", ok: int = 0, passed: int = 0) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO tls_clients (ident, fp, host, name, ok, passed, last_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(ident, fp, host) DO UPDATE SET name = excluded.name, ok = MAX(ok, excluded.ok), "
+                "passed = passed + excluded.passed, last_at = excluded.last_at",
+                (ident, fp, host, name, ok, passed, time.time()))
+
+    def tls_refusals(self) -> list[dict]:
+        """I programmi non intercettati: per gli host elencati o, se non hanno mai accettato la CA, per tutti."""
+        return [{**dict(r), "hosts": (r["hosts"] or "").split()} for r in self.conn.execute(
+            "SELECT ident, fp, name, MAX(ok) ok, SUM(passed) passed, MAX(last_at) last_at, "
+            "GROUP_CONCAT(NULLIF(host, ''), ' ') hosts FROM tls_clients GROUP BY ident, fp "
+            "HAVING MAX(host != '') OR (SUM(passed) AND NOT MAX(ok)) ORDER BY last_at DESC LIMIT 500")]
+
+    def tls_forget(self, ident: str, fp: str) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM tls_clients WHERE ident = ? AND fp = ?", (ident, fp))
 
     # ---- chiavi ----
 
@@ -423,14 +521,35 @@ class Store:
                 drop.append((r["id"],))
                 continue
             seen[key] = r["id"]
-            host_learned = learned.get(r["host"])
-            lkey = compute_key(*parts, headers, body, kc, host_learned) if host_learned else None
+            lkey = learned_key(*parts, headers, body, kc, learned.get(r["host"]))
             updates.append((key, lkey, resource_key(*parts, body, kc), r["id"]))
         with self.conn:
             self.conn.executemany("DELETE FROM entries WHERE id = ?", drop)
             self.conn.execute("UPDATE entries SET key = 'tmp:' || id WHERE proto = 'http'")
             self.conn.executemany("UPDATE entries SET key = ?, lkey = ?, rkey = ? WHERE id = ?", updates)
         return len(drop)
+
+
+_EVIDENCE = (f"SELECT host, header, SUM(same) s, SUM(diff) d, SUM(same > 0) p, SUM(rkey LIKE '{REPEAT_MARK}%') r, "
+             f"SUM(rkey = '{VARY_MARK}') vary, SUM(rkey = '{USER_MARK}') user FROM learn_obs ")
+
+
+def _status(r, lc) -> str:
+    """Cosa dicono le prove raccolte su un header di un host. Lo User-Agent cambia a ogni esecuzione dei tool di
+    recon, spesso su fonti con un solo percorso: bastano min_samples risposte uguali nel tempo, anche sulla stessa
+    risorsa, e si tollera una differenza ogni tre conferme (errori passeggeri del server)."""
+    agent = r["header"] == AGENT
+    if r["user"]:
+        return "blocked_user"
+    if r["vary"]:
+        return "blocked_vary"
+    if r["d"] > (r["s"] // 3 if agent else 0):
+        return "relevant"
+    if r["header"] in lc.never_learn:
+        return "never"
+    if (r["s"] >= lc.min_samples and r["p"] >= lc.min_paths) or (agent and r["r"] + 1 >= lc.min_samples):
+        return "learned"
+    return "candidate"
 
 
 def _header_map(headers, kc: KeyConfig) -> dict[str, list[bytes]]:

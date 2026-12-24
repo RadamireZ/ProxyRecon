@@ -11,9 +11,10 @@ from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from mitmproxy import dns
 from mitmproxy.addons.savehar import SaveHar
 from mitmproxy.io import har
-from mitmproxy.net import encoding
 
-from proxyrecon.cachekey import KeyConfig
+from proxyrecon import clients
+from proxyrecon.bodies import decode_body
+from proxyrecon.cachekey import KeyConfig, ascii_host
 from proxyrecon.config import Config
 from proxyrecon.controller import ControllerError, ProxyController
 from proxyrecon.flows import flow_from_row, http_entry
@@ -54,7 +55,7 @@ def render_body(raw: bytes | None, headers: list[list[str]]) -> dict:
     if enc and enc != "identity" and raw:
         result["encoding"] = enc
         try:
-            body = encoding.decode(raw, enc)
+            body = decode_body(raw, enc)
         except Exception:
             result["decode_error"] = f"impossibile decodificare {enc}"
     result["decoded_size"] = len(body)
@@ -198,7 +199,7 @@ def create_app(cfg: Config, controller: ProxyController) -> Flask:
 
     @app.post("/api/entries/clear")
     def clear_entries():
-        f = filters(request.get_json(silent=True) or {})
+        f = filters(request.get_json())  # JSON non valido: 400, non "nessun filtro"
         return jsonify({"deleted": with_store(lambda s: s.delete_entries(f))})
 
     # ---- apprendimento ----
@@ -221,6 +222,22 @@ def create_app(cfg: Config, controller: ProxyController) -> Flask:
             s.recompute_lkeys(host, s.learned_for(host, cfg.learning), kc)
 
         with_store(apply)
+        return jsonify({"ok": True})
+
+    # ---- programmi che non accettano la CA ----
+
+    @app.get("/api/container")
+    def container():
+        return jsonify(clients.container(request.args.get("ip", "")))
+
+    @app.get("/api/tls")
+    def tls_refusals():
+        return jsonify(with_store(lambda s: s.tls_refusals()))
+
+    @app.post("/api/tls/forget")
+    def tls_forget():
+        data = request.get_json(silent=True) or {}
+        with_store(lambda s: s.tls_forget(str(data.get("ident", "")), str(data.get("fp", ""))))
         return jsonify({"ok": True})
 
     # ---- export / import HAR ----
@@ -248,10 +265,14 @@ def create_app(cfg: Config, controller: ProxyController) -> Flask:
             imported = skipped = 0
             for item in items:
                 try:
+                    content = item["response"]["content"]
+                    if not item["response"]["status"] or (content.get("size", 0) > 0 and "text" not in content):
+                        skipped += 1  # richiesta annullata, o HAR esportato senza i body
+                        continue
                     flow = har.request_to_flow(item)
                     for name in [k for k in flow.request.headers if k.startswith(":")]:
                         del flow.request.headers[name]  # pseudo-header HTTP/2 dei browser
-                    host = flow.request.pretty_host.lower()
+                    host = ascii_host(flow.request.pretty_host)
                     learned = s.learned_for(host, cfg.learning) if cfg.learning.enabled else None
                     if s.save(http_entry(flow, "import", kc, learned or None)):
                         imported += 1
