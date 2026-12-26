@@ -36,7 +36,7 @@ richieste ed esporta/importa la cache in formato HAR.
 
 | Scope | Cosa intercetta | Default all'avvio |
 |---|---|---|
-| **Sistema** | tutti i processi dell'host: browser, tool, docker daemon (TCP 80/443 + DNS) | Off |
+| **Sistema** | tutti i processi dell'host: browser, tool, docker daemon, container con `--network host` (TCP 80/443 + DNS) | Off |
 | **Docker** | container sulle bridge `docker0`/`br-*` (TCP 80/443 + DNS) | Off |
 | **Proxy esplicito** | solo i tool configurati con `127.0.0.1:3128` | Start |
 
@@ -93,6 +93,25 @@ cache, monta l'elenco di CA dell'host, dopo `trust-ca.sh`:
 `/etc/pki/tls/certs/ca-bundle.crt`.) Il volume basta a git e ai tool in Go o Rust; le
 variabili servono a Python e Node, che spesso usano un elenco proprio. Provati così: amass,
 assetfinder, findomain, shosubgo, subdominator, subfinder.
+
+Un container avviato con `--network host` è un programma dell'host come gli altri: passa da
+**Sistema**, non da Docker. La cache funziona allo stesso modo, ma dai la CA a tutti: se lo
+stesso programma gira sia con la CA sia senza, quello senza perde la prima connessione verso
+ogni host, che da lì in poi resta senza cache per entrambi. Su una rete bridge invece ogni
+container è riconosciuto a parte.
+
+**Solo alcuni container.** Collegali a una rete dedicata e indica solo quella allo scope Docker:
+gli altri, su qualunque rete, non passano dal proxy.
+
+```bash
+docker network create -o com.docker.network.bridge.name=br-proxyrecon proxyrecon
+```
+```toml
+docker_interfaces = ["br-proxyrecon"]   # in [proxy], poi sudo systemctl restart proxyrecon
+```
+
+I container scelti partono con `--network proxyrecon` e con il volume e le variabili qui sopra. Con
+lo scope in Off, o il servizio fermo, funzionano lo stesso, senza proxy.
 
 Il DNS dei container passa dallo scope Docker, anche sulle reti create con
 `docker network create`. Se però l'host usa un resolver locale (`nameserver 127.0.0.1`),
@@ -203,7 +222,8 @@ oppure lo Stop. Per non apprendere mai lo `User-Agent` aggiungilo a `never_learn
   di nuovo e aggiornata. Di default nessuna scadenza.
 - **Coalescing** (`coalesce`): se arrivano richieste identiche mentre la prima è
   ancora in corso, al target ne parte una sola e le altre ricevono la stessa
-  risposta.
+  risposta. Vale anche per il DNS (domande A e AAAA): container avviati insieme
+  chiedono gli stessi nomi nello stesso istante.
 
 ## Pannello
 

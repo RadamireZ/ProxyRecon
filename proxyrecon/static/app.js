@@ -150,10 +150,10 @@ const scopeAction = (scope, action) => busyCall(`/api/scope/${scope}/${action}`)
 let lastPerScope = {};
 async function refreshStats() {
   const f = filterValues();
-  const s = await api("/api/stats?" + qs({ scope: f.scope || "", proto: f.proto || "" }));
+  const s = await api("api/stats?" + qs({ scope: f.scope || "", proto: f.proto || "" }));
   if (s.error) return;
   // Le card degli scope ignorano il filtro di scope (ognuna mostra il proprio), non quello di protocollo.
-  const cards = f.scope ? await api("/api/stats?" + qs({ proto: f.proto || "" })) : s;
+  const cards = f.scope ? await api("api/stats?" + qs({ proto: f.proto || "" })) : s;
   lastPerScope = cards.per_scope || {};
   $("k-total").textContent = fmtNum(s.total);
   $("k-saved").textContent = fmtNum(s.saved);
@@ -172,7 +172,7 @@ async function refreshStats() {
 // ---- elenco ----
 
 async function refreshEntries() {
-  const data = await api("/api/entries?" + qs({ ...filterValues(), offset: state.offset, limit: PAGE }));
+  const data = await api("api/entries?" + qs({ ...filterValues(), offset: state.offset, limit: PAGE }));
   if (data.error) return;
   state.total = data.total;
   const rows = data.items.map((it) => {
@@ -203,7 +203,7 @@ async function refreshEntries() {
 
 async function refreshHosts() {
   const { host, ...f } = filterValues();
-  const list = await api("/api/hosts?" + qs(f));
+  const list = await api("api/hosts?" + qs(f));
   if (!Array.isArray(list)) return;
   $("hosts").replaceChildren(...list.map((h) => el("option", { value: h.host, label: `${h.host} (${h.n})` })));
 }
@@ -215,19 +215,19 @@ async function clearEntries() {
     ? `Eliminare dalla cache le ${nf.format(state.total)} voci che corrispondono ai filtri?`
     : `Eliminare TUTTA la cache (${nf.format(state.total)} voci)?`;
   if (!confirm(msg)) return;
-  await api("/api/entries/clear", "POST", f);
+  await api("api/entries/clear", "POST", f);
   state.offset = 0;
   await refresh();
 }
 
 function exportHar() {
-  window.location.href = "/api/export.har?" + qs(filterValues());
+  window.location.href = "api/export.har?" + qs(filterValues());
 }
 
 async function importHar(file) {
   const fd = new FormData();
   fd.append("file", file);
-  const res = await api("/api/import", "POST", fd);
+  const res = await api("api/import", "POST", fd);
   alert(res.error ? `Import fallito: ${res.error}` : `Importate ${res.imported} richieste (${res.skipped} saltate: già presenti o senza risposta).`);
   await refresh();
 }
@@ -235,7 +235,7 @@ async function importHar(file) {
 // ---- apprendimento ----
 
 async function refreshLearning() {
-  const data = await api("/api/learning");
+  const data = await api("api/learning");
   if (data.error) return;
   $("learn-intro").textContent = data.enabled
     ? `Se la stessa risorsa viene richiesta con header diversi e la risposta resta identica, quell'header è un indizio di irrilevanza per l'host. ` +
@@ -248,7 +248,7 @@ async function refreshLearning() {
     const action = r.status === "never" || r.status === "blocked_vary" ? el("span") :
       el("button", {
         class: "btn btn-ghost btn-sm", type: "button", text: blocked ? "Sblocca" : "Blocca",
-        on: { click: async () => { await api("/api/learning/block", "POST", { host: r.host, header: r.header, blocked: !blocked }); refreshLearning(); } },
+        on: { click: async () => { await api("api/learning/block", "POST", { host: r.host, header: r.header, blocked: !blocked }); refreshLearning(); } },
       });
     return el("tr", {},
       el("td", { class: "url", text: r.host }),
@@ -266,7 +266,7 @@ async function refreshLearning() {
 // ---- programmi che non accettano la CA ----
 
 async function refreshTls() {
-  const programs = await api("/api/tls");
+  const programs = await api("api/tls");
   if (programs.error) return;
   $("tls-rows").replaceChildren(...programs.map((p) => {
     // Chi ha accettato la CA altrove la rifiuta solo per questi host; gli altri passano sempre.
@@ -278,7 +278,7 @@ async function refreshTls() {
       el("td", { text: fmtTime(p.last_at) }),
       el("td", {}, el("button", {
         class: "btn btn-ghost btn-sm", type: "button", text: "Riprova",
-        on: { click: async () => { await api("/api/tls/forget", "POST", { ident: p.ident, fp: p.fp }); refreshTls(); } },
+        on: { click: async () => { await api("api/tls/forget", "POST", { ident: p.ident, fp: p.fp }); refreshTls(); } },
       })));
   }));
   $("tls-empty").hidden = programs.length > 0;
@@ -339,7 +339,7 @@ async function deleteDetail() {
 // ---- eventi e polling ----
 
 async function refresh() {
-  const s = await api("/api/status");
+  const s = await api("api/status");
   if (s.offline) {
     $("engine-pill").className = "pill pill-off";
     $("engine-pill").querySelector(".pill-icon").textContent = "○";
@@ -357,7 +357,7 @@ async function refresh() {
 function filtersChanged() { state.offset = 0; refreshStats(); refreshEntries(); refreshHosts(); }
 
 $("poweroff").addEventListener("click", () => {
-  if (confirm("Spegnere tutti gli scope e il motore? Il traffico tornerà diretto e nulla verrà più messo in cache.")) busyCall("/api/poweroff");
+  if (confirm("Spegnere tutti gli scope e il motore? Il traffico tornerà diretto e nulla verrà più messo in cache.")) busyCall("api/poweroff");
 });
 for (const id of ["f-scope", "f-proto", "f-method", "f-status", "f-hit"]) $(id).addEventListener("change", filtersChanged);
 let typingTimer;

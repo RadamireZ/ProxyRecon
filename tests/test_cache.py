@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import json
 import os
 import random
@@ -8,8 +9,10 @@ import zlib
 from types import SimpleNamespace
 
 import pytest
-from mitmproxy import dns
+from mitmproxy import certs, dns, options
+from mitmproxy.addons import dns_resolver
 from mitmproxy.test import taddons, tflow, tutils
+from mitmproxy.tools.dump import DumpMaster
 
 import proxyrecon.addon as engine
 from proxyrecon.addon import ProxyReconCache
@@ -47,6 +50,28 @@ def run_addon(tmp_path, scenario, extra=""):
                            proxyrecon_db=str(tmp_path / "cache.db"))
             await scenario(addon)
             addon.done()
+
+    asyncio.run(main())
+
+
+def run_real_proxy(tmp_path, mode, scenario, **opts):
+    """Un mitmproxy vero con l'addon caricato come fa il servizio (-s), quindi prima degli hook predefiniti."""
+    # Come nel servizio la CA c'è già: se nascesse ora sembrerebbe cambiata, e si dimenticherebbe chi non l'accetta.
+    certs.CertStore.from_store(tmp_path / "conf", "mitmproxy", 2048)
+
+    async def main():
+        o = options.Options(confdir=str(tmp_path / "conf"), mode=[mode + "@127.0.0.1:0"])
+        master = DumpMaster(o, with_termlog=False, with_dumper=False)
+        o.update_defer(proxyrecon_config=write_config(tmp_path), proxyrecon_db=str(tmp_path / "cache.db"))
+        o.update(scripts=[engine.__file__], **opts)
+        running = asyncio.create_task(master.run())
+        while not (addrs := master.addons.get("proxyserver").listen_addrs()):
+            await asyncio.sleep(0.05)
+        try:
+            await asyncio.wait_for(asyncio.to_thread(scenario, addrs[0][1]), 20)
+        finally:
+            master.shutdown()
+            await running
 
     asyncio.run(main())
 
@@ -259,6 +284,133 @@ def test_dns_cache_hit_keeps_query_id(tmp_path):
         assert [a.data for a in second.response.answers] == [a.data for a in first.response.answers]
 
     run_addon(tmp_path, scenario, "[dns]\nrespect_ttl = false\n")
+
+
+def question(n=1, name="crt.sh", kind=dns.types.A):
+    flow = tflow.tdnsflow()
+    flow.request.id = n
+    flow.request.questions = [dns.Question(name, kind, dns.classes.IN)]
+    return flow
+
+
+def answer(addon, flow, code=dns.response_codes.NOERROR, **kw):
+    flow.response = tutils.tdnsresp(**{"questions": flow.request.questions, "response_code": code, **kw})
+    addon.dns_response(flow)
+
+
+def test_same_dns_question_in_flight_is_asked_once(tmp_path):
+    """8 container avviati insieme chiedono gli stessi nomi nello stesso istante."""
+    async def scenario(addon):
+        for outcome in ("miss", "refresh"):  # anche quando la risposta salvata è scaduta
+            leader, *others = [question(n, name) for n, name in enumerate(["crt.sh", "CRT.sh"] * 4)]
+            await addon.dns_request(leader)
+            waiting = [asyncio.create_task(addon.dns_request(f)) for f in others]
+            await asyncio.sleep(0.05)
+            assert leader.metadata["proxyrecon"] == outcome and not any(w.done() for w in waiting)
+            answer(addon, leader)
+            await asyncio.gather(*waiting)
+            assert {f.metadata["proxyrecon"] for f in others} == {"hit"}
+            assert [(f.response.id, f.response.question.name) for f in others] == [(f.request.id, f.request.question.name) for f in others]
+            assert not addon.inflight and not addon.leaders
+            later(addon, 3600)
+
+    run_addon(tmp_path, scenario)
+
+
+@pytest.mark.parametrize(("limit", "extra"), [(0.3, ""), (30, "[cache]\ncoalesce_timeout = 0.3\n")])
+def test_dns_question_goes_on_without_its_leader(tmp_path, monkeypatch, limit, extra):
+    """Se la domanda uguale già in corso fallisce, o non riceve risposta, chi aspettava fa la sua."""
+    monkeypatch.setattr(engine, "DNS_WAIT_SECONDS", limit)
+    ends = {"errore.example": lambda addon, f: addon.dns_error(f),
+            "servfail.example": lambda addon, f: answer(addon, f, dns.response_codes.SERVFAIL),
+            "troncata.example": lambda addon, f: answer(addon, f, truncation=True),
+            "muto.example": lambda addon, f: None}
+
+    async def scenario(addon):
+        for name, end in ends.items():
+            leader, waiter = question(name=name), question(name=name)
+            await addon.dns_request(leader)
+            started = time.monotonic()
+            waiting = asyncio.create_task(addon.dns_request(waiter))
+            await asyncio.sleep(0.05)
+            end(addon, leader)
+            await waiting
+            assert waiter.response is None and waiter.metadata["proxyrecon"] == "miss"
+            elapsed = time.monotonic() - started
+            assert 0.25 < elapsed < 1 if name == "muto.example" else elapsed < 0.2
+
+    run_addon(tmp_path, scenario, extra)
+
+
+@pytest.mark.parametrize(("kinds", "extra"), [
+    ((dns.types.TXT, dns.types.NS, dns.types.MX, dns.types.CNAME), ""),
+    ((dns.types.A, dns.types.AAAA), "[cache]\ncoalesce = false\n"),
+])
+def test_dns_questions_that_never_wait(tmp_path, kinds, extra):
+    """Un hook in attesa ferma la connessione, che non riceve più risposte dal server: con le domande che ci passano due
+    connessioni si bloccherebbero a vicenda."""
+    async def scenario(addon):
+        for kind in kinds:
+            for n in range(2):
+                flow = question(n, kind=kind)
+                await asyncio.wait_for(addon.dns_request(flow), 0.2)
+                assert flow.metadata["proxyrecon"] == "miss"
+        assert not addon.inflight
+
+    run_addon(tmp_path, scenario, extra)
+
+
+def test_answer_to_another_dns_question_is_not_saved(tmp_path):
+    """Stesso ID per due domande in corso sulla stessa connessione: mitmproxy usa un solo flusso per entrambe."""
+    async def scenario(addon):
+        flow = question(name="uno.example", kind=dns.types.TXT)
+        await addon.dns_request(flow)
+        first, second = flow.request, question(name="due.example", kind=dns.types.TXT).request
+        flow.request = second
+        await addon.dns_request(flow)
+        for asked in (first, second):
+            answer(addon, flow, questions=asked.questions)
+        flush(addon)
+        saved = db(addon, lambda: addon.store.conn.execute("SELECT url, resp_body FROM entries").fetchall())
+        assert [(r["url"], dns.DNSMessage.unpack(r["resp_body"]).question.name) for r in saved] == [("dns:due.example?type=TXT", "due.example")]
+
+    run_addon(tmp_path, scenario)
+
+
+def test_real_dns_simultaneous_clients_and_reused_id(tmp_path, monkeypatch):
+    asked = []
+
+    async def resolve(self, query):
+        asked.append(query.question.name)
+        await asyncio.sleep(0.3)
+        return query.succeed([dns.ResourceRecord.A(query.question.name, ipaddress.IPv4Address("10.0.0.1"))])
+
+    monkeypatch.setattr(dns_resolver.DnsResolver, "resolve", resolve)
+
+    def talk(port):
+        clients = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(20)]
+
+        def send(client, n, name):
+            client.sendto(question(n, name).request.packed, ("127.0.0.1", port))
+
+        def receive(client):
+            client.settimeout(5)
+            msg = dns.DNSMessage.unpack(client.recv(512))
+            return msg.id, msg.question.name, len(msg.answers)
+
+        try:
+            for n, client in enumerate(clients):
+                send(client, n, "crt.sh")
+            assert [receive(c) for c in clients] == [(n, "crt.sh", 1) for n in range(20)]
+            assert asked == ["crt.sh"]
+            for name in ("a.example", "b.example"):  # sulla stessa connessione, con lo stesso ID
+                send(clients[0], 7, name)
+                assert receive(clients[0]) == (7, name, 1)
+        finally:
+            for client in clients:
+                client.close()
+
+    run_real_proxy(tmp_path, "dns", talk)
 
 
 def test_har_export_import_roundtrip(tmp_path):

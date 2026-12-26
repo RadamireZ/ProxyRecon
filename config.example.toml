@@ -19,7 +19,7 @@ docker_port = 3130         # listener trasparente dello scope Docker
 dns_host_port = 3131
 dns_docker_port = 3132
 intercept_ports = [80, 443]
-docker_interfaces = ["docker0", "br-+"]   # "+" = wildcard iptables
+docker_interfaces = ["docker0", "br-+"]   # "+" = wildcard iptables. Solo alcuni container: una rete dedicata (README)
 block_quic = true                         # blocca HTTP/3 (UDP 443): i browser ripiegano su TCP
 run_as_user = "proxyrecon"                # il suo traffico è escluso dal redirect
 stream_large_bodies = "10m"               # oltre: streaming, niente cache
@@ -94,8 +94,8 @@ skip_text = [
     "api count exceeded", "rate limit exceeded",    # HackerTarget, GitHub
 ]
 
-coalesce = true          # richieste identiche contemporanee: al target ne parte una sola
-coalesce_timeout = 30.0  # secondi di attesa massima per le richieste accodate
+coalesce = true          # richieste identiche contemporanee, anche DNS (A e AAAA): ne parte una sola
+coalesce_timeout = 30.0  # secondi di attesa massima per le richieste accodate (DNS: al più 2)
 
 [learning]
 # Impara quali header non cambiano la risposta di un host (es. User-Agent) e

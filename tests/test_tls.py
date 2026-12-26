@@ -9,7 +9,6 @@ import resource
 import socket
 import ssl
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -18,16 +17,14 @@ from mitmproxy import certs, options, tls
 from mitmproxy.proxy.context import Context
 from mitmproxy.proxy.layers.tls import parse_client_hello
 from mitmproxy.test import tflow
-from mitmproxy.tools.dump import DumpMaster
 
 from proxyrecon import clients
-from proxyrecon.addon import ProxyReconCache
 from proxyrecon.clients import Program, accepts, fingerprint
 from proxyrecon.config import Config
 from proxyrecon.controller import ProxyController
 from proxyrecon.store import Store
 from proxyrecon.web import create_app
-from test_cache import db, flush, run_addon, write_config
+from test_cache import db, flush, run_addon, run_real_proxy
 
 REFUSED = "The client does not trust the proxy's certificate for x (tlsv1 alert unknown ca)"
 CLOSED = "The client disconnected during the handshake. If this happens consistently for x, ..."
@@ -355,39 +352,24 @@ def test_real_proxy_with_and_without_the_ca(tmp_path):
         finally:
             conn.close()
 
-    async def main():
-        opts = options.Options(confdir=str(tmp_path / "conf"), mode=["regular@127.0.0.1:0"], ssl_insecure=True)
-        master = DumpMaster(opts, with_termlog=False, with_dumper=False)
-        addon = ProxyReconCache()
-        master.addons.add(addon)
-        opts.update(connection_strategy="lazy", proxyrecon_config=write_config(tmp_path), proxyrecon_db=str(tmp_path / "cache.db"))
-        running = asyncio.create_task(master.run())
-        while not (addrs := master.addons.get("proxyserver").listen_addrs()):
-            await asyncio.sleep(0.05)
+    def scenario(port):
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         assert soft == hard, "con 1024 descrittori un amass blocca il motore"
-        port, real = addrs[0][1], str(tmp_path / "origin" / "origin-ca-cert.pem")
-        proxy = str(tmp_path / "conf" / "mitmproxy-ca-cert.pem")
-        try:
-            assert await asyncio.to_thread(get, port, real) == "rifiutato", "la prova"
-            assert served == []
-            for _ in range(2):  # intatto fino al server: certificato vero, nessuna cache
-                assert await asyncio.to_thread(get, port, real) == (b"ciao", "origin")
-            assert len(served) == 2
-            for _ in range(2):  # chi ha la CA riceve la seconda risposta dalla cache
-                assert await asyncio.to_thread(get, port, proxy, True) == (b"ciao", "mitmproxy")
-            assert len(served) == 3
-        finally:
-            master.shutdown()
-            await running
-        store = Store(tmp_path / "cache.db")
-        [row] = store.tls_refusals()
-        assert (row["hosts"], row["passed"]) == (["localhost"], 2)
-        store.close()
+        real, proxy = str(tmp_path / "origin" / "origin-ca-cert.pem"), str(tmp_path / "conf" / "mitmproxy-ca-cert.pem")
+        assert get(port, real) == "rifiutato", "la prova"
+        assert served == []
+        for _ in range(2):  # intatto fino al server: certificato vero, nessuna cache
+            assert get(port, real) == (b"ciao", "origin")
+        assert len(served) == 2
+        for _ in range(2):  # chi ha la CA riceve la seconda risposta dalla cache
+            assert get(port, proxy, True) == (b"ciao", "mitmproxy")
+        assert len(served) == 3
 
     try:
-        started = time.monotonic()
-        asyncio.run(main())
-        assert time.monotonic() - started < 20
+        run_real_proxy(tmp_path, "regular", scenario, connection_strategy="lazy", ssl_insecure=True)
     finally:
         origin.shutdown()
+    store = Store(tmp_path / "cache.db")
+    [row] = store.tls_refusals()
+    assert (row["hosts"], row["passed"]) == (["localhost"], 2)
+    store.close()

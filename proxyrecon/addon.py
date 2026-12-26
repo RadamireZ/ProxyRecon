@@ -46,6 +46,7 @@ CA_BUNDLE = Path("/etc/ssl/certs/ca-certificates.crt")  # quello della macchina,
 QUICK_CLOSE = 1.0           # secondi: chi chiude così presto, senza una richiesta, può aver rifiutato la CA
 PROBE_SECONDS = 1.0         # attesa massima dell'esito di un'altra connessione dello stesso programma
 LOOKUP_SECONDS = 0.2        # meno di quanto Docker impiega a dare lo stesso indirizzo a un altro container
+DNS_WAIT_SECONDS = 2.0      # attesa massima di una domanda DNS uguale già in corso: i client ci riprovano dopo 5
 
 
 class ProxyReconCache:
@@ -244,12 +245,12 @@ class ProxyReconCache:
 
     # ---- coalescing: richieste identiche in volo partono una volta sola ----
 
-    async def _join_inflight(self, key: str) -> http.Response | None:
+    async def _join_inflight(self, key: str, timeout: float) -> http.Response | dns.DNSMessage | None:
         entry = self.inflight.get(key)
         if entry is None:
             return None
         fut, started = entry
-        remaining = self.cfg.cache.coalesce_timeout - (time.monotonic() - started)
+        remaining = timeout - (time.monotonic() - started)
         if remaining <= 0:
             return None
         try:
@@ -263,7 +264,7 @@ class ProxyReconCache:
         self.inflight[key] = (fut, time.monotonic())
         self.leaders[flow.id] = fut
 
-    def _resolve(self, flow, resp: http.Response | None) -> None:
+    def _resolve(self, flow, resp: http.Response | dns.DNSMessage | None) -> None:
         # Risolve il proprio future, anche se nel frattempo un altro flusso ha preso il suo posto
         # in inflight: chi si era accodato a questo lo sta ancora aspettando.
         fut = self.leaders.pop(flow.id, None)
@@ -402,7 +403,7 @@ class ProxyReconCache:
                 return
 
         if self.cfg.cache.coalesce:
-            resp = await self._join_inflight(key)
+            resp = await self._join_inflight(key, self.cfg.cache.coalesce_timeout)
             if resp is not None:
                 flow.response = resp
                 flow.metadata[M] = "hit"
@@ -472,6 +473,8 @@ class ProxyReconCache:
     # ---- DNS ----
 
     async def dns_request(self, flow: dns.DNSFlow) -> None:
+        if flow.metadata:  # sulla connessione è tornato lo stesso ID: mitmproxy riusa il flusso, con la risposta di prima
+            flow.response = flow.error = None
         if flow.response is not None or self.store is None:
             return
         scope = self.scope_of(flow.client_conn)
@@ -488,6 +491,12 @@ class ProxyReconCache:
             flow.metadata[M] = "record"
             self._count(scope, "dns", "bypass")
             return
+        # Se la stessa domanda è già in corso la sua risposta sarà in cache. Solo A e AAAA, che mitmproxy risolve prima di
+        # passare alla domanda successiva della connessione: le altre hanno bisogno della connessione per ricevere la
+        # risposta, e due in attesa l'una dell'altra si bloccherebbero.
+        if (self.cfg.cache.coalesce and q.class_ == dns.classes.IN and q.type in (dns.types.A, dns.types.AAAA)
+                and not await self._join_inflight(key, min(DNS_WAIT_SECONDS, self.cfg.cache.coalesce_timeout))):
+            self._lead(flow, key)
         cached = await self._db(self.store.lookup, key)
         if cached is not None and not self._expired(cached):
             try:
@@ -501,17 +510,20 @@ class ProxyReconCache:
         self._count(scope, "dns", "miss")
 
     def dns_response(self, flow: dns.DNSFlow) -> None:
-        if flow.response and flow.response.question:
-            self._add_addresses(flow.response.question.name, flows.answered_ips(flow.response))
-        outcome = flow.metadata.get(M)
-        if outcome not in ("miss", "record", "refresh") or self.store is None or flow.response is None:
-            return
-        if flow.response.truncation:  # il client riproverà via TCP: non va riusata
-            return
-        if flow.response.response_code in (dns.response_codes.SERVFAIL, dns.response_codes.REFUSED):
-            return  # errori temporanei del resolver
-        entry = flows.dns_entry(flow, flow.metadata[M_SCOPE], flow.metadata[M_KEY], self.cfg.dns.negative_ttl)
-        self._bg(self.store.save, entry, outcome == "refresh")
+        resp, outcome = flow.response, flow.metadata.get(M)
+        if resp and resp.question:
+            self._add_addresses(resp.question.name, flows.answered_ips(resp))
+        # Non si salvano le risposte troncate (il client riproverà via TCP), gli errori temporanei del resolver e le
+        # risposte a un'altra domanda, fatta con lo stesso ID.
+        if (outcome in ("miss", "record", "refresh") and self.store and resp and resp.question and not resp.truncation
+                and resp.response_code not in (dns.response_codes.SERVFAIL, dns.response_codes.REFUSED)
+                and dns_key(resp.question.name, resp.question.type, resp.question.class_) == flow.metadata[M_KEY]):
+            entry = flows.dns_entry(flow, flow.metadata[M_SCOPE], flow.metadata[M_KEY], self.cfg.dns.negative_ttl)
+            self._bg(self.store.save, entry, outcome == "refresh")
+        self._resolve(flow, resp)  # chi aspettava la rilegge dalla cache
+
+    def dns_error(self, flow: dns.DNSFlow) -> None:
+        self._resolve(flow, None)
 
 
 def _ca_version() -> str:
